@@ -593,12 +593,38 @@ function showMenuAction(action) {
 // SINKRONISASI SAAT PILIH TOKO & BOOTSTRAP
 // ============================================================================
 function _rtAfterShopReady() {
-  const curShop = (typeof activeShopConfig !== 'undefined') ? activeShopConfig : null;
+  const curShop = (typeof activeShopConfig !== 'undefined' && activeShopConfig)
+    ? activeShopConfig
+    : (typeof getShopConfig === 'function' ? getShopConfig() : null);
   if (!curShop) return;
+
+  if (typeof activeShopConfig !== 'undefined' && !activeShopConfig) {
+    activeShopConfig = curShop;
+  }
+  if (typeof currentShop !== 'undefined' && !currentShop && curShop.nama) {
+    currentShop = curShop.nama;
+  }
+
+  if (typeof window.applyAppBrandingToDOM === 'function') {
+    try {
+      window.applyAppBrandingToDOM();
+    } catch (err) {
+      console.error('[realtime] applyAppBrandingToDOM error:', err);
+    }
+  }
+  if (typeof window.updateIdentityUI === 'function') {
+    try {
+      window.updateIdentityUI();
+    } catch (err) {
+      console.error('[realtime] updateIdentityUI error:', err);
+    }
+  }
+
   fetchBalances({ silent: false });
   const menuEl = document.getElementById('menu-container');
   if (menuEl && !menuEl.innerHTML.trim()) {
-    changeTab('penjualan');
+    const targetTab = curShop.default_tab || (curShop.is_admin ? 'stok' : 'penjualan');
+    changeTab(targetTab);
   }
 }
 
@@ -638,7 +664,12 @@ async function _rtBootstrapApp() {
   initTooltips();
   setupSupabaseRealtime();
   checkPendingOrdersCount();
-  _rtAfterShopReady();
+  const _hasActiveShop = (typeof activeShopConfig !== 'undefined' && Boolean(activeShopConfig));
+  if (!_hasActiveShop && typeof window.restoreSavedShopSession === 'function') {
+    window.restoreSavedShopSession();
+  } else {
+    _rtAfterShopReady();
+  }
 
   window.addEventListener('online', () => {
     _rtToast('success', 'Koneksi kembali online. Menyinkronkan data...');
