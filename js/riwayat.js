@@ -1299,7 +1299,8 @@ function _rw2RenderNormalOrRincian(listEl, pagEl, rows, detailed) {
     const methodLabel = _getDisplayMethodLabel(r.metode, true) || r.metode || '-';
     const items = _parseTrxDetailItems(r);
     const detailObj = _parseTrxDetailJson(r) || {};
-    const sisa = Number(detailObj.sisa || 0);
+    const billing = _rw2CalcBilling(r, items, detailObj);
+    const sisa = billing.sisa;
     const branch = _isRiwayatAdmin() ? _getTrxBranchKode(r) : '';
 
     let itemsHtml = '';
@@ -1322,6 +1323,8 @@ function _rw2RenderNormalOrRincian(listEl, pagEl, rows, detailed) {
       r.kategori ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${isDel ? 'bg-rose-100 text-rose-700' : (isTrf ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-600')}">${_rw2Esc(r.kategori)}</span>` : '',
       branch ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 uppercase">${_rw2Esc(branch)}</span>` : '',
       isRev ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-800">REVISI</span>' : '',
+      billing.diskon > 0 ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-50 text-rose-600 border border-rose-200">Diskon -${_rw2Esc(_rw2Rp(billing.diskon, false))}</span>` : '',
+      billing.diskon > 0 ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-blue-50 text-blue-700">Tagihan ${_rw2Esc(_rw2Rp(billing.totalTagihan, false))}</span>` : '',
       sisa > 0 ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-orange-100 text-orange-700">Sisa ${_rw2Esc(_rw2Rp(sisa, false))}</span>` : ''
     ].filter(Boolean).join('');
 
@@ -1330,7 +1333,7 @@ function _rw2RenderNormalOrRincian(listEl, pagEl, rows, detailed) {
       '  <div class="flex items-start justify-between gap-3">',
       '    <div class="min-w-0 flex-1">',
       `      <div class="flex flex-wrap items-center gap-1.5"><span class="text-xs sm:text-sm font-black text-slate-800 ${isDel ? 'line-through' : ''} truncate">${_rw2Esc(pel)}</span>${badges}</div>`,
-      `      <p class="text-[10px] sm:text-[11px] text-slate-400 mt-0.5 font-mono">${_rw2Esc(_formatWaktuRiwayat(r.waktu))} • ${_rw2Esc(methodLabel)}${r.id ? ' • #' + _rw2Esc(String(r.id).slice(-8)) : ''}</p>`,
+      `      <p class="text-[10px] sm:text-[11px] text-slate-400 mt-0.5 font-mono">${_rw2Esc(_rw2FormatWaktu(r.waktu))} • ${_rw2Esc(methodLabel)}${r.id ? ' • #' + _rw2Esc(String(r.id).slice(-8)) : ''}</p>`,
       r.keterangan ? `<p class="text-[11px] text-slate-600 mt-1 break-words">${_rw2Esc(r.keterangan)}</p>` : '',
       itemsHtml,
       r.catatan_revisi ? `<p class="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 mt-1.5">Revisi: ${_rw2Esc(r.catatan_revisi)}</p>` : '',
@@ -1499,14 +1502,150 @@ function setRiwayatPage(pageNum) {
   if (listEl) listEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
+function _rw2ToNum(val) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  const raw = String(val).trim();
+  if (!raw) return null;
+  if (/^-?\d+(\.\d{1,2})?$/.test(raw)) {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }
+  const cleaned = raw.replace(/rp/gi, '').replace(/\s+/g, '');
+  if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(cleaned)) {
+    const n = Number(cleaned.replace(/\./g, '').replace(',', '.'));
+    return Number.isFinite(n) ? n : null;
+  }
+  const fallback = Number(cleaned.replace(/[^\d.-]/g, ''));
+  return Number.isFinite(fallback) ? fallback : null;
+}
+
+function _rw2FormatWaktu(input) {
+  if (!input) return '-';
+  try {
+    if (typeof _formatWaktuRiwayat === 'function') {
+      const res = _formatWaktuRiwayat(input);
+      if (typeof res === 'string' && res.trim() && res !== '[object Object]') return res.trim();
+      if (res && typeof res === 'object') {
+        const direct = res.full || res.formatted || res.text || res.label || res.display;
+        if (typeof direct === 'string' && direct.trim()) return direct.trim();
+        const tgl = res.tanggal || res.tgl || res.date || res.dateStr || '';
+        const jam = res.jam || res.waktu || res.time || res.timeStr || '';
+        const joined = [tgl, jam].map((x) => String(x || '').trim()).filter(Boolean).join(' ');
+        if (joined) return joined;
+      }
+    }
+  } catch (_) {}
+  try {
+    const d = (input instanceof Date) ? input : new Date(input);
+    if (!Number.isNaN(d.getTime())) {
+      const offsetMin = (typeof _getTzOffsetMinutes === 'function') ? _getTzOffsetMinutes() : 480;
+      const shifted = new Date(d.getTime() + (offsetMin * 60000));
+      const dd = String(shifted.getUTCDate()).padStart(2, '0');
+      const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+      const yy = shifted.getUTCFullYear();
+      const hh = String(shifted.getUTCHours()).padStart(2, '0');
+      const mi = String(shifted.getUTCMinutes()).padStart(2, '0');
+      return `${dd}/${mm}/${yy} ${hh}:${mi}`;
+    }
+  } catch (_) {}
+  return String(input);
+}
+
+function _rw2CalcBilling(row, items = [], detailObj = {}) {
+  const safeDetail = (detailObj && typeof detailObj === 'object') ? detailObj : {};
+  const merged = {
+    ...(safeDetail.summary && typeof safeDetail.summary === 'object' ? safeDetail.summary : {}),
+    ...(safeDetail.ringkasan && typeof safeDetail.ringkasan === 'object' ? safeDetail.ringkasan : {}),
+    ...(safeDetail.pembayaran && typeof safeDetail.pembayaran === 'object' ? safeDetail.pembayaran : {}),
+    ...safeDetail
+  };
+  const pickNum = (keys, objs) => {
+    for (const o of objs) {
+      if (!o || typeof o !== 'object') continue;
+      for (const k of keys) {
+        if (Object.prototype.hasOwnProperty.call(o, k)) {
+          const n = _rw2ToNum(o[k]);
+          if (n !== null) return n;
+        }
+      }
+    }
+    return null;
+  };
+
+  const itemsSum = (Array.isArray(items) ? items : []).reduce((acc, it) => {
+    const qty = _rw2ToNum(it?.qty ?? it?.jumlah) ?? 1;
+    const harga = _rw2ToNum(it?.harga ?? it?.harga_satuan ?? it?.price) ?? 0;
+    const sub = _rw2ToNum(it?.subtotal ?? it?.total);
+    return acc + (sub !== null ? sub : (qty * harga));
+  }, 0);
+
+  const rawSubtotal = pickNum(['subtotal_kotor', 'subtotalKotor', 'subtotal', 'sub_total', 'total_kotor', 'totalKotor'], [merged, row]);
+  const rawDiskon   = pickNum(['diskon', 'discount', 'potongan', 'diskon_rp', 'diskonRp', 'diskon_nominal'], [merged, row]);
+  const rawTotal    = pickNum(['total_tagihan', 'totalTagihan', 'total_akhir', 'totalAkhir', 'grand_total', 'grandTotal', 'total_bersih', 'total'], [merged, row]);
+  const rawSisa     = pickNum(['sisa', 'sisa_piutang', 'sisaPiutang', 'sisa_tagihan', 'sisaTagihan', 'piutang'], [merged, row]);
+  const rawDp       = pickNum(['dp', 'dibayar', 'uang_muka', 'bayar', 'paid'], [merged, row]);
+
+  const masuk = Math.max(0, _rw2ToNum(row?.masuk) ?? 0);
+  const keluar = Math.max(0, _rw2ToNum(row?.keluar) ?? 0);
+  const baseAmt = masuk > 0 ? masuk : keluar;
+  const sisa = Math.max(0, rawSisa ?? 0);
+
+  const subtotalKotor = (rawSubtotal !== null && rawSubtotal > 0)
+    ? rawSubtotal
+    : (itemsSum > 0 ? itemsSum : (baseAmt + sisa + Math.max(0, rawDiskon ?? 0)));
+
+  let diskon = Math.max(0, rawDiskon ?? 0);
+  let totalTagihan = 0;
+
+  if (rawTotal !== null && rawTotal >= 0) {
+    totalTagihan = rawTotal;
+    if (rawDiskon === null && subtotalKotor > totalTagihan) {
+      diskon = subtotalKotor - totalTagihan;
+    }
+  } else if (rawDiskon !== null) {
+    totalTagihan = Math.max(0, subtotalKotor - diskon);
+  } else if (rawSisa !== null) {
+    totalTagihan = baseAmt + sisa;
+    if (subtotalKotor > totalTagihan) {
+      diskon = subtotalKotor - totalTagihan;
+    }
+  } else {
+    totalTagihan = subtotalKotor;
+  }
+
+  const dibayar = rawDp !== null ? rawDp : baseAmt;
+  return { subtotalKotor, diskon, totalTagihan, dibayar, sisa };
+}
+
 function copyTrxText(idx) {
   const r = (_riwayatState.filteredRows || [])[idx];
   if (!r) return;
   const pel = _getTrxPelanggan(r) || '-';
-  const items = _parseTrxDetailItems(r).map((it) => `- ${it.nama || it.nama_barang || '-'} x${it.qty || 1}: ${_rw2Rp(it.subtotal ?? (Number(it.qty || 1) * Number(it.harga || 0)))}`).join('\n');
-  const amt = Number(r.masuk || 0) > 0 ? _rw2Rp(r.masuk) : _rw2Rp(r.keluar || 0);
-  const txt = [`*${pel}*`, _formatWaktuRiwayat(r.waktu), `Kategori: ${r.kategori || '-'}`, `Metode: ${_getDisplayMethodLabel(r.metode, false) || r.metode || '-'}`, items, `Total: *${amt}*`, r.keterangan ? `Ket: ${r.keterangan}` : ''].filter(Boolean).join('\n');
-  if (typeof clipboard === 'function') clipboard(txt, 'Ringkasan transaksi disalin!');
+  const itemList = _parseTrxDetailItems(r);
+  const detailObj = _parseTrxDetailJson(r) || {};
+  const billing = _rw2CalcBilling(r, itemList, detailObj);
+  const items = itemList.map((it) => {
+    const qty = _rw2ToNum(it?.qty ?? it?.jumlah) ?? 1;
+    const harga = _rw2ToNum(it?.harga ?? it?.harga_satuan ?? it?.price) ?? 0;
+    const sub = _rw2ToNum(it?.subtotal ?? it?.total) ?? (qty * harga);
+    return `- ${it.nama || it.nama_barang || '-'} x${qty}: ${_rw2Rp(sub)}`;
+  }).join('\n');
+
+  const lines = [
+    `*${pel}*`,
+    _rw2FormatWaktu(r.waktu),
+    `Kategori: ${r.kategori || '-'}`,
+    `Metode: ${_getDisplayMethodLabel(r.metode, false) || r.metode || '-'}`,
+    items,
+    `Subtotal Kotor: ${_rw2Rp(billing.subtotalKotor)}`,
+    billing.diskon > 0 ? `Diskon: - ${_rw2Rp(billing.diskon)}` : '',
+    `Total Tagihan: *${_rw2Rp(billing.totalTagihan)}*`,
+    billing.sisa > 0 ? `Dibayar: ${_rw2Rp(billing.dibayar)} | Sisa Piutang: ${_rw2Rp(billing.sisa)}` : '',
+    r.keterangan ? `Ket: ${r.keterangan}` : ''
+  ].filter(Boolean).join('\n');
+
+  if (typeof clipboard === 'function') clipboard(lines, 'Ringkasan transaksi disalin!');
 }
 
 function openTrxDetailModalByIdx(idx) {
@@ -1515,20 +1654,42 @@ function openTrxDetailModalByIdx(idx) {
   const pel = _getTrxPelanggan(r) || '-';
   const items = _parseTrxDetailItems(r);
   const detailObj = _parseTrxDetailJson(r) || {};
+  const billing = _rw2CalcBilling(r, items, detailObj);
   const isDel = _rw2IsDeleted(r);
+  const waktuLabel = _rw2FormatWaktu(r.waktu);
+
   const itemsTable = items.length
-    ? '<div class="border border-slate-200 rounded-xl overflow-hidden"><table class="w-full text-xs"><thead class="bg-slate-50 text-[10px] uppercase text-slate-500"><tr><th class="p-2 text-left">Item</th><th class="p-2 text-right">Qty</th><th class="p-2 text-right">Subtotal</th></tr></thead><tbody>' +
-      items.map((it) => `<tr class="border-t border-slate-100"><td class="p-2 font-bold text-slate-700">${_rw2Esc(it.nama || it.nama_barang || '-')}</td><td class="p-2 text-right font-mono">${Number(it.qty || 1)}</td><td class="p-2 text-right font-mono font-bold">${_rw2Esc(_rw2Rp(it.subtotal ?? (Number(it.qty || 1) * Number(it.harga || 0))))}</td></tr>`).join('') +
+    ? '<div class="border border-slate-200 rounded-xl overflow-hidden"><table class="w-full text-xs"><thead class="bg-slate-50 text-[10px] uppercase text-slate-500"><tr><th class="p-2 text-left">Item</th><th class="p-2 text-right">Qty</th><th class="p-2 text-right hidden sm:table-cell">Harga</th><th class="p-2 text-right">Subtotal</th></tr></thead><tbody>' +
+      items.map((it) => {
+        const qty = _rw2ToNum(it?.qty ?? it?.jumlah) ?? 1;
+        const hargaRaw = _rw2ToNum(it?.harga ?? it?.harga_satuan ?? it?.price);
+        const subRaw = _rw2ToNum(it?.subtotal ?? it?.total);
+        const sub = subRaw !== null ? subRaw : (qty * (hargaRaw ?? 0));
+        const harga = hargaRaw !== null ? hargaRaw : (qty > 0 ? sub / qty : 0);
+        return `<tr class="border-t border-slate-100"><td class="p-2"><p class="font-bold text-slate-700">${_rw2Esc(it.nama || it.nama_barang || '-')}</p><p class="text-[10px] font-mono text-slate-400 sm:hidden">@ ${_rw2Esc(_rw2Rp(harga))}</p></td><td class="p-2 text-right font-mono">${qty}</td><td class="p-2 text-right font-mono text-slate-500 hidden sm:table-cell">${_rw2Esc(_rw2Rp(harga))}</td><td class="p-2 text-right font-mono font-bold text-slate-800">${_rw2Esc(_rw2Rp(sub))}</td></tr>`;
+      }).join('') +
       '</tbody></table></div>'
     : '<p class="text-xs text-slate-400">Tidak ada rincian item.</p>';
 
+  const billingBox = [
+    '<div class="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1.5 text-xs">',
+    `  <div class="flex items-center justify-between gap-2"><span class="text-slate-500 font-semibold">Subtotal Kotor</span><span class="font-mono font-bold text-slate-700">${_rw2Esc(_rw2Rp(billing.subtotalKotor))}</span></div>`,
+    `  <div class="flex items-center justify-between gap-2"><span class="text-slate-500 font-semibold">Diskon</span><span class="font-mono font-bold ${billing.diskon > 0 ? 'text-rose-600' : 'text-slate-400'}">${billing.diskon > 0 ? '- ' : ''}${_rw2Esc(_rw2Rp(billing.diskon))}</span></div>`,
+    `  <div class="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200"><span class="text-slate-800 font-black">Total Tagihan</span><span class="font-mono font-black text-blue-700 text-sm">${_rw2Esc(_rw2Rp(billing.totalTagihan))}</span></div>`,
+    (billing.sisa > 0 || (billing.totalTagihan > 0 && billing.dibayar !== billing.totalTagihan))
+      ? `  <div class="flex items-center justify-between gap-2 text-[11px] text-slate-500 pt-1 border-t border-dashed border-slate-200"><span>Dibayar: <b class="font-mono text-emerald-600">${_rw2Esc(_rw2Rp(billing.dibayar))}</b></span><span>Sisa: <b class="font-mono ${billing.sisa > 0 ? 'text-amber-600' : 'text-slate-500'}">${_rw2Esc(_rw2Rp(billing.sisa))}</b></span></div>`
+      : '',
+    '</div>'
+  ].filter(Boolean).join('\n');
+
   const html = [
     '<div class="space-y-3">',
-    `  <div class="flex items-start justify-between gap-2"><div><h3 class="text-base font-black text-slate-800">${_rw2Esc(pel)}</h3><p class="text-[11px] font-mono text-slate-400">${_rw2Esc(_formatWaktuRiwayat(r.waktu))} • ID: ${_rw2Esc(r.id || '-')}</p></div><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${isDel ? 'bg-rose-100 text-rose-700' : 'bg-blue-100 text-blue-700'}">${_rw2Esc(r.kategori || '-')}</span></div>`,
-    `  <div class="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-3 rounded-xl"><div><p class="text-[10px] font-bold uppercase text-slate-400">Masuk</p><p class="font-mono font-black text-emerald-600">${_rw2Esc(_rw2Rp(r.masuk || 0))}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Keluar</p><p class="font-mono font-black text-rose-600">${_rw2Esc(_rw2Rp(r.keluar || 0))}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Metode</p><p class="font-bold text-slate-700">${_rw2Esc(_getDisplayMethodLabel(r.metode, false) || r.metode || '-')}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Sisa / Piutang</p><p class="font-mono font-bold text-amber-600">${_rw2Esc(_rw2Rp(detailObj.sisa || 0))}</p></div></div>`,
+    `  <div class="flex items-start justify-between gap-2"><div><h3 class="text-base font-black text-slate-800">${_rw2Esc(pel)}</h3><p class="text-[11px] font-mono text-slate-400">${_rw2Esc(waktuLabel)} • ID: ${_rw2Esc(r.id || '-')}</p></div><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${isDel ? 'bg-rose-100 text-rose-700' : 'bg-blue-100 text-blue-700'}">${_rw2Esc(r.kategori || '-')}</span></div>`,
+    `  <div class="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-3 rounded-xl"><div><p class="text-[10px] font-bold uppercase text-slate-400">Masuk</p><p class="font-mono font-black text-emerald-600">${_rw2Esc(_rw2Rp(r.masuk || 0))}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Keluar</p><p class="font-mono font-black text-rose-600">${_rw2Esc(_rw2Rp(r.keluar || 0))}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Metode</p><p class="font-bold text-slate-700">${_rw2Esc(_getDisplayMethodLabel(r.metode, false) || r.metode || '-')}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Sisa / Piutang</p><p class="font-mono font-bold text-amber-600">${_rw2Esc(_rw2Rp(billing.sisa))}</p></div></div>`,
     r.keterangan ? `<p class="text-xs text-slate-600"><b>Keterangan:</b> ${_rw2Esc(r.keterangan)}</p>` : '',
     r.catatan_revisi ? `<p class="text-xs text-amber-800 bg-amber-50 border border-amber-200 p-2 rounded-lg"><b>Catatan Revisi:</b> ${_rw2Esc(r.catatan_revisi)}</p>` : '',
     itemsTable,
+    billingBox,
     '  <div class="flex flex-wrap gap-2 pt-2">',
     `    <button type="button" onclick="if(typeof shareNotaJPG==='function') shareNotaJPG(_riwayatState.filteredRows[${idx}])" class="px-3 py-2 rounded-xl bg-blue-600 text-white text-xs font-black">Share Nota JPG</button>`,
     `    <button type="button" onclick="copyTrxText(${idx})" class="px-3 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold">Salin WA</button>`,
@@ -1541,7 +1702,6 @@ function openTrxDetailModalByIdx(idx) {
 
   if (typeof openGeneralModal === 'function') openGeneralModal(html, { title: 'Detail Transaksi' });
 }
-
 function openTrxDetailModal(idOrRow) {
   const idx = _rw2RowIdxById(idOrRow);
   if (idx >= 0) openTrxDetailModalByIdx(idx);
