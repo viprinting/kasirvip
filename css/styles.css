@@ -505,3 +505,9 @@ body.mode-pintas-active .mode-pintas-full-width {
     box-sizing: border-box !important;
   }
 }
+
+/* kasirvip-swal-zindex-fix-start */
+.swal2-container {
+  z-index: 10900 !important;
+}
+/* kasirvip-swal-zindex-fix-end */
