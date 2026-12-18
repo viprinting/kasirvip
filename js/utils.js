@@ -647,7 +647,8 @@ function getSelectedPaymentMethod(radioGroupName, resolveCash = true) {
   if (!checked) return '';
   const val = String(checked.value || '').trim();
   if (resolveCash && val.toLowerCase() === 'cash' && typeof getActualCashMethod === 'function') {
-    return getActualCashMethod() || val;
+    const shopObj = (typeof activeShopConfig !== 'undefined' && activeShopConfig) ? activeShopConfig : null;
+    return getActualCashMethod(shopObj) || val;
   }
   return val;
 }

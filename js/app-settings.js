@@ -699,12 +699,24 @@ function getActualCashMethod(shopNameOrObj = null) {
       (m) => m.nama_db.toLowerCase() === shop.default_cash_metode.toLowerCase()
     );
     if (match) return match.nama_db;
+    console.warn(`[app-settings] default_cash_metode "${shop.default_cash_metode}" untuk "${shop.kode}" belum terdaftar/aktif di metode_pembayaran.`);
+    return shop.default_cash_metode;
+  }
+
+  // Toko non-admin tidak boleh diam-diam jatuh ke Cash toko lain
+  if (shop && !shop.is_admin) {
+    const shopLabel = String(shop.label_tampil || shop.nama || '').trim().toLowerCase();
+    if (shopLabel) {
+      const matchByName = allActive.find(
+        (m) => m.tipe === 'cash' && m.nama_db.toLowerCase().includes(shopLabel)
+      );
+      if (matchByName) return matchByName.nama_db;
+    }
+    return '';
   }
 
   const firstCash = allActive.find((m) => m.tipe === 'cash');
-  if (firstCash) return firstCash.nama_db;
-
-  return (shop && shop.default_cash_metode) ? shop.default_cash_metode : '';
+  return firstCash ? firstCash.nama_db : '';
 }
 
 function getFilterCategories(shopNameOrObj = null) {
