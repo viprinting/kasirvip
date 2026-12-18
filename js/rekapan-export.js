@@ -1,0 +1,1790 @@
+// ============================================================================
+// js/rekapan-export.js
+// Mode Rekapan Penjualan (tanpa thead ganda), syncCheckboxes, markPriceEdited,
+// prosesUpdateTerpilihLangsung, getProcessedRekapanRows, kirimRekapanKeSpreadsheet,
+// salinRekapanKeClipboard, downloadExcel multi-tabel, generateNotaHTML & shareNotaJPG.
+// ============================================================================
+
+const _rekapanState = {
+  selectedKeys: new Set(),
+  editedPrices: new Map(), // rowKey -> { rowKey, trxId, itemIndex, oldPrice, newPrice, stokId, namaBarang, qty, isToko, kodeToko, pelanggan }
+  lastRows: [],
+  filterKeyword: '',
+  filterTokoOnly: false,
+  sortField: 'waktu',      // 'waktu' | 'pelanggan' | 'barang' | 'subtotal'
+  sortDir: 'desc',         // 'desc' | 'asc'
+  lockTokoPrice: true,
+  isUpdating: false
+};
+
+// ============================================================================
+// HELPER UMUM & RESOLUSI KONFIGURASI DINAMIS DARI DATABASE
+// ============================================================================
+function _rxEsc(value) {
+  if (typeof escapeHtml === 'function') return escapeHtml(value);
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function _rxAttr(value) {
+  if (typeof escapeAttr === 'function') return escapeAttr(value);
+  return _rxEsc(value).replace(/`/g, '&#96;');
+}
+
+function _rxRp(value, withPrefix = true) {
+  if (typeof formatRupiah === 'function') return formatRupiah(value, withPrefix);
+  const num = Math.round(Number(value || 0));
+  const sign = num < 0 ? '-' : '';
+  const abs = Math.abs(num).toLocaleString('id-ID');
+  return withPrefix ? `${sign}Rp ${abs}` : `${sign}${abs}`;
+}
+
+function _rxUnmask(value) {
+  if (typeof unmask === 'function') return unmask(value);
+  if (typeof value === 'number') return Number.isFinite(value) ? Math.round(value) : 0;
+  const cleaned = String(value ?? '').replace(/[^0-9-]/g, '');
+  const parsed = parseInt(cleaned, 10);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function _rxMask(valueOrEl) {
+  if (typeof maskNominal === 'function') return maskNominal(valueOrEl);
+  if (valueOrEl && typeof valueOrEl === 'object' && 'value' in valueOrEl) {
+    const n = _rxUnmask(valueOrEl.value);
+    valueOrEl.value = n > 0 ? n.toLocaleString('id-ID') : '';
+    return valueOrEl.value;
+  }
+  const n = _rxUnmask(valueOrEl);
+  return n > 0 ? n.toLocaleString('id-ID') : '';
+}
+
+function _rxToast(type, message, duration = 2600) {
+  if (typeof toast === 'function') {
+    toast(type, message, duration);
+  } else {
+    console.log(`[${type}] ${message}`);
+  }
+}
+
+function _rxSafeFilePart(text, fallback = 'Laporan') {
+  const clean = String(text || '')
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, '')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return clean || fallback;
+}
+
+function _rxSafeSheetName(name, usedSet) {
+  let clean = String(name || 'Sheet')
+    .replace(/[:\\/?*\[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 31) || 'Sheet';
+
+  let candidate = clean;
+  let counter = 2;
+  while (usedSet.has(candidate.toLowerCase())) {
+    const suffix = ` ${counter}`;
+    candidate = clean.slice(0, 31 - suffix.length) + suffix;
+    counter += 1;
+  }
+  usedSet.add(candidate.toLowerCase());
+  return candidate;
+}
+
+function _rxGetActiveShop() {
+  if (typeof activeShopConfig !== 'undefined' && activeShopConfig) return activeShopConfig;
+  return (typeof getShopConfig === 'function') ? getShopConfig() : null;
+}
+
+function _rxResolveShopForTrx(trx) {
+  const shops = (typeof getActiveShops === 'function') ? getActiveShops(true) : [];
+  if (trx && Array.isArray(shops) && shops.length > 0) {
+    const detail = _rxParseDetail(trx);
+    const code = String(trx.toko_kode ?? detail?.toko_kode ?? detail?.kode_toko ?? '').trim().toLowerCase();
+    const nama = String(trx.toko_nama ?? detail?.toko_nama ?? '').trim().toLowerCase();
+    if (code) {
+      const byCode = shops.find((s) => String(s.kode || '').trim().toLowerCase() === code);
+      if (byCode) return byCode;
+    }
+    if (nama) {
+      const byName = shops.find((s) =>
+        String(s.nama || '').trim().toLowerCase() === nama ||
+        String(s.label_tampil || '').trim().toLowerCase() === nama
+      );
+      if (byName) return byName;
+    }
+  }
+  const active = _rxGetActiveShop();
+  if (active && !active.is_admin) return active;
+  return active || (shops.find((s) => !s.is_admin) || null);
+}
+
+function _rxParseDetail(row) {
+  if (typeof _parseTrxDetailJson === 'function') return _parseTrxDetailJson(row);
+  if (!row || row.detail_json === null || row.detail_json === undefined) return {};
+  if (typeof row.detail_json === 'object') return row.detail_json;
+  if (typeof row.detail_json === 'string') {
+    try {
+      const parsed = JSON.parse(row.detail_json);
+      return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+  return {};
+}
+
+function _rxExtractItems(row) {
+  const detail = _rxParseDetail(row);
+  if (Array.isArray(detail)) return { items: detail, shape: 'array', detail };
+  if (Array.isArray(detail.items)) return { items: detail.items, shape: 'items', detail };
+  if (Array.isArray(detail.barang)) return { items: detail.barang, shape: 'barang', detail };
+  return { items: [], shape: 'none', detail };
+}
+
+function _rxGetPeriodLabel() {
+  if (typeof _getPeriodChipLabel === 'function') return _getPeriodChipLabel();
+  if (typeof _riwayatState !== 'undefined' && _riwayatState.dateStart && _riwayatState.dateEnd) {
+    return `${_riwayatState.dateStart} s.d. ${_riwayatState.dateEnd}`;
+  }
+  return 'Periode Aktif';
+}
+
+function _rxFormatWaktu(iso) {
+  if (typeof _formatWaktuRiwayat === 'function') return _formatWaktuRiwayat(iso);
+  if (!iso) return { tgl: '-', jam: '', full: '-' };
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { tgl: String(iso), jam: '', full: String(iso) };
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const yyyy = d.getFullYear();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return { tgl: `${dd}/${mm}/${yyyy}`, jam: `${hh}:${mi}`, full: `${dd}/${mm}/${yyyy} ${hh}:${mi}` };
+}
+
+function _rxGetPelangganName(row) {
+  if (typeof _getTrxPelanggan === 'function') return _getTrxPelanggan(row);
+  return String(row?.subjek ?? row?.nama_pelanggan ?? '').trim() || '-';
+}
+
+function _rxLookupCustomerMeta(namaPelanggan) {
+  const raw = String(namaPelanggan || '').trim();
+  if (!raw || raw === '-') return null;
+  // Lepaskan tag inisial toko di akhir nama seperti " (X)" saat mencocokkan ke tabel pelanggan
+  const stripped = raw.replace(/\s*\([A-Z0-9]{1,3}\)\s*$/i, '').trim();
+  if (typeof getPelangganByName === 'function') {
+    return getPelangganByName(raw) || getPelangganByName(stripped) || null;
+  }
+  const pool = (typeof dataPelangganGlobal !== 'undefined' && Array.isArray(dataPelangganGlobal)) ? dataPelangganGlobal : [];
+  return pool.find((p) => {
+    const pName = String(p.nama || '').trim().toUpperCase();
+    return pName === raw.toUpperCase() || pName === stripped.toUpperCase();
+  }) || null;
+}
+
+function _rxGetMethodLabel(namaDb, shortMode = false) {
+  if (typeof _getDisplayMethodLabel === 'function') return _getDisplayMethodLabel(namaDb, shortMode);
+  return String(namaDb || '-').trim() || '-';
+}
+
+function _rxGetKategoriSistem() {
+  const raw = (typeof getSetting === 'function') ? getSetting('kategori_sistem', {}) : {};
+  const obj = (raw && typeof raw === 'object') ? raw : {};
+  return {
+    penjualan: String(obj.penjualan || 'PENJUALAN').toUpperCase(),
+    pembelian: String(obj.pembelian || 'PEMBELIAN').toUpperCase(),
+    operasional: String(obj.operasional || 'OPERASIONAL').toUpperCase(),
+    pengembalian_dana: String(obj.pengembalian_dana || 'PENGEMBALIAN DANA').toUpperCase()
+  };
+}
+
+function _rxIsSalesRow(row) {
+  if (!row) return false;
+  const kat = _rxGetKategoriSistem();
+  const rowKat = String(row.kategori || '').trim().toUpperCase();
+  const rowTipe = String(row.tipe || '').trim().toUpperCase();
+  if (rowKat === kat.penjualan || rowTipe === kat.penjualan) return true;
+  if (rowKat.includes('PENJUALAN') || rowTipe.includes('PENJUALAN')) return true;
+  return false;
+}
+
+function _rxGetExcelConfig(shopObj = null) {
+  const raw = (typeof getSetting === 'function') ? getSetting('excel_config', {}) : {};
+  const cfg = (raw && typeof raw === 'object') ? raw : {};
+  const sheetNames = (cfg.sheet_names && typeof cfg.sheet_names === 'object') ? cfg.sheet_names : {};
+  const shopName = String(shopObj?.label_tampil || shopObj?.nama || cfg.nama_usaha_default || 'Laporan').trim();
+
+  return {
+    filePrefix: String(cfg.file_prefix || cfg.nama_file_prefix || cfg.nama_file || `Laporan_${shopName}`).trim(),
+    judulLaporan: String(cfg.judul_laporan || cfg.judul || `LAPORAN TRANSAKSI ${shopName.toUpperCase()}`).trim(),
+    sheetTransaksi: String(sheetNames.transaksi || cfg.sheet_transaksi || 'Transaksi').trim(),
+    sheetRekapan: String(sheetNames.rekapan || cfg.sheet_rekapan || 'Rekapan Barang').trim(),
+    sheetRingkasan: String(sheetNames.ringkasan || cfg.sheet_ringkasan || 'Ringkasan & Bonus').trim(),
+    sheetPiutang: String(sheetNames.piutang || cfg.sheet_piutang || 'Piutang').trim(),
+    showBonus: cfg.tampilkan_bonus === true || cfg.show_bonus === true || Number(cfg.bonus_per_order || 0) > 0 || (cfg.bonus_rules && typeof cfg.bonus_rules === 'object' && Object.keys(cfg.bonus_rules).length > 0),
+    bonusPerOrder: Number(cfg.bonus_per_order || 0),
+    bonusRules: (cfg.bonus_rules && typeof cfg.bonus_rules === 'object') ? cfg.bonus_rules : {},
+    bonusLabel: String(cfg.bonus_label || 'Bonus Orderan').trim(),
+    includePiutangSheet: cfg.tampilkan_sheet_piutang !== false
+  };
+}
+
+function _rxGetNotaConfig(shopObj = null) {
+  const raw = (typeof getSetting === 'function') ? getSetting('nota_config', {}) : {};
+  const cfg = (raw && typeof raw === 'object') ? raw : {};
+  const appNama = (typeof getSetting === 'function') ? getSetting('app_branding.nama_aplikasi', 'Kasir') : 'Kasir';
+
+  const headerName = String(
+    shopObj?.nota_header ||
+    shopObj?.label_tampil ||
+    shopObj?.nama ||
+    cfg.header ||
+    cfg.judul ||
+    appNama
+  ).trim();
+
+  const alamat = String(
+    shopObj?.alamat ||
+    cfg.alamat ||
+    ''
+  ).trim();
+
+  const telepon = String(
+    shopObj?.telepon ||
+    shopObj?.no_wa ||
+    shopObj?.whatsapp ||
+    cfg.telepon ||
+    cfg.no_wa ||
+    cfg.wa ||
+    ''
+  ).trim();
+
+  const website = String(
+    shopObj?.website ||
+    cfg.website ||
+    ''
+  ).trim();
+
+  const footer = String(
+    shopObj?.footer_nota ||
+    shopObj?.nota_footer ||
+    cfg.footer ||
+    cfg.catatan_kaki ||
+    'Terima kasih atas kepercayaan Anda.'
+  ).trim();
+
+  const logoUrl = String(
+    shopObj?.logo_url ||
+    cfg.logo_url ||
+    cfg.logo ||
+    ''
+  ).trim();
+
+  const warnaKey = String(shopObj?.warna || cfg.warna || cfg.warna_aksen || 'blue').trim();
+  const hexPalette = {
+    blue: '#2563eb',
+    indigo: '#4f46e5',
+    emerald: '#059669',
+    green: '#16a34a',
+    amber: '#d97706',
+    orange: '#ea580c',
+    rose: '#e11d48',
+    red: '#dc2626',
+    purple: '#7c3aed',
+    slate: '#1e293b',
+    cyan: '#0891b2',
+    teal: '#0d9488'
+  };
+  const accentHex = warnaKey.startsWith('#') ? warnaKey : (hexPalette[warnaKey.toLowerCase()] || '#1e293b');
+
+  const widthNum = Number(cfg.lebar_px || cfg.width || 440);
+  const scaleNum = Number(cfg.scale || 2);
+  const qualityNum = Number(cfg.kualitas || cfg.quality || 0.92);
+
+  return {
+    header: headerName,
+    subjudul: String(shopObj?.tagline || cfg.subjudul || cfg.tagline || '').trim(),
+    alamat,
+    telepon,
+    website,
+    footer,
+    logoUrl,
+    accentHex,
+    inisial: String(shopObj?.inisial || '').trim().toUpperCase(),
+    widthPx: Number.isFinite(widthNum) ? Math.max(300, Math.min(720, Math.round(widthNum))) : 440,
+    scale: Number.isFinite(scaleNum) ? Math.max(1, Math.min(3, scaleNum)) : 2,
+    quality: Number.isFinite(qualityNum) ? Math.max(0.5, Math.min(1, qualityNum)) : 0.92,
+    tampilkanLogo: cfg.tampilkan_logo !== false,
+    tampilkanAlamat: cfg.tampilkan_alamat !== false,
+    tampilkanTelepon: cfg.tampilkan_telepon !== false,
+    tampilkanWebsite: cfg.tampilkan_website !== false,
+    tampilkanMetode: cfg.tampilkan_metode !== false,
+    tampilkanStatus: cfg.tampilkan_status !== false,
+    tampilkanId: cfg.tampilkan_id !== false,
+    labelLunas: String(cfg.label_lunas || 'LUNAS').trim(),
+    labelBelumLunas: String(cfg.label_belum_lunas || 'BELUM LUNAS / DP').trim(),
+    jamOperasional: String(shopObj?.jam_operasional || cfg.jam_operasional || '').trim()
+  };
+}
+
+function _rxGetSourceTransactions(rowsOverride = null) {
+  if (Array.isArray(rowsOverride)) return rowsOverride;
+  if (typeof _riwayatState !== 'undefined' && Array.isArray(_riwayatState.filteredRows)) {
+    return _riwayatState.filteredRows;
+  }
+  if (Array.isArray(window.filteredTransactions)) return window.filteredTransactions;
+  if (Array.isArray(window.allTransactions)) return window.allTransactions;
+  return [];
+}
+
+// ============================================================================
+// GET PROCESSED REKAPAN ROWS (FLATTEN ITEM PENJUALAN DARI detail_json)
+// ============================================================================
+function getProcessedRekapanRows(rowsOverride = null, options = {}) {
+  const source = _rxGetSourceTransactions(rowsOverride);
+  const isAdm = (typeof _isRiwayatAdmin === 'function') ? _isRiwayatAdmin() : Boolean(typeof isAdminMode !== 'undefined' && isAdminMode);
+  const hiddenKw = (!isAdm && typeof _getHiddenKeywordsNonAdmin === 'function') ? _getHiddenKeywordsNonAdmin() : [];
+  const includeAllTypes = Boolean(options.includeAllTypes);
+  const ignoreLocalFilter = Boolean(options.ignoreLocalFilter);
+  const kwLower = ignoreLocalFilter ? '' : String(_rekapanState.filterKeyword || '').trim().toLowerCase();
+
+  const processed = [];
+
+  source.forEach((trx) => {
+    if (!trx) return;
+    if (!isAdm && hiddenKw.length > 0 && typeof _isHiddenForNonAdmin === 'function' && _isHiddenForNonAdmin(trx, hiddenKw)) {
+      return;
+    }
+    if (!includeAllTypes && !_rxIsSalesRow(trx)) return;
+
+    const pelanggan = _rxGetPelangganName(trx);
+    const custMeta = _rxLookupCustomerMeta(pelanggan);
+    const isToko = Boolean(custMeta && custMeta.is_toko);
+    const kodeToko = isToko ? String(custMeta.kode_toko || '').trim().toLowerCase() : '';
+    const waktuInfo = _rxFormatWaktu(trx.waktu);
+    const { items, shape, detail } = _rxExtractItems(trx);
+    const jenisOrderan = String(detail?.jenis_orderan || '').trim().toUpperCase();
+    const metodeRaw = String(trx.metode || '').trim();
+    const metodeLabel = _rxGetMethodLabel(metodeRaw, true);
+    const shopTrx = _rxResolveShopForTrx(trx);
+    const tokoKode = String(trx.toko_kode ?? detail?.toko_kode ?? shopTrx?.kode ?? '').trim();
+    const tokoNama = String(trx.toko_nama ?? detail?.toko_nama ?? shopTrx?.label_tampil ?? '').trim();
+    const diskonTrx = Number(trx.diskon ?? detail?.diskon ?? 0);
+    const sisaTrx = Number(detail?.sisa ?? 0);
+
+    if (items.length > 0) {
+      items.forEach((it, idx) => {
+        if (!it || typeof it !== 'object') return;
+        const namaBarang = String(it.nama_barang ?? it.nama ?? '-').trim().toUpperCase();
+        const qty = Math.max(0, Number(it.qty ?? it.jumlah ?? 1));
+        const harga = Math.max(0, Number(it.harga ?? it.harga_satuan ?? 0));
+        const subtotalRaw = Number(it.subtotal ?? (qty * harga));
+        const subtotal = Number.isFinite(subtotalRaw) ? subtotalRaw : (qty * harga);
+        const rowKey = `${trx.id}::${idx}`;
+        const stokId = it.stok_id ?? it.id_stok ?? null;
+
+        processed.push({
+          rowKey,
+          trx_id: String(trx.id || ''),
+          waktu: trx.waktu || '',
+          tgl_label: waktuInfo.tgl,
+          jam_label: waktuInfo.jam,
+          pelanggan,
+          is_toko: isToko,
+          kode_toko: kodeToko,
+          item_index: idx,
+          detail_shape: shape,
+          has_detail_array: true,
+          stok_id: stokId,
+          nama_barang: namaBarang,
+          kategori: String(it.kategori || jenisOrderan || trx.kategori || '').trim().toUpperCase(),
+          jenis_orderan: jenisOrderan,
+          qty,
+          harga,
+          harga_asli: harga,
+          subtotal,
+          diskon_trx: idx === 0 ? diskonTrx : 0,
+          sisa_trx: idx === 0 ? sisaTrx : 0,
+          metode: metodeRaw,
+          metode_label: metodeLabel,
+          toko_kode: tokoKode,
+          toko_nama: tokoNama
+        });
+      });
+    } else {
+      const nominal = Math.max(0, Number(trx.masuk || 0) + diskonTrx);
+      const fallbackNama = String(trx.keterangan || trx.kategori || 'TRANSAKSI').trim().toUpperCase();
+      processed.push({
+        rowKey: `${trx.id}::0`,
+        trx_id: String(trx.id || ''),
+        waktu: trx.waktu || '',
+        tgl_label: waktuInfo.tgl,
+        jam_label: waktuInfo.jam,
+        pelanggan,
+        is_toko: isToko,
+        kode_toko: kodeToko,
+        item_index: 0,
+        detail_shape: shape,
+        has_detail_array: false,
+        stok_id: null,
+        nama_barang: fallbackNama,
+        kategori: String(jenisOrderan || trx.kategori || '').trim().toUpperCase(),
+        jenis_orderan: jenisOrderan,
+        qty: 1,
+        harga: nominal,
+        harga_asli: nominal,
+        subtotal: nominal,
+        diskon_trx: diskonTrx,
+        sisa_trx: sisaTrx,
+        metode: metodeRaw,
+        metode_label: metodeLabel,
+        toko_kode: tokoKode,
+        toko_nama: tokoNama
+      });
+    }
+  });
+
+  // Terapkan filter lokal khusus mode Rekapan
+  let filtered = processed.filter((row) => {
+    if (!ignoreLocalFilter && _rekapanState.filterTokoOnly && !row.is_toko) return false;
+    if (kwLower) {
+      const hay = [
+        row.trx_id,
+        row.pelanggan,
+        row.kode_toko,
+        row.nama_barang,
+        row.kategori,
+        row.metode,
+        row.metode_label
+      ].join(' ').toLowerCase();
+      if (!hay.includes(kwLower)) return false;
+    }
+    return true;
+  });
+
+  // Pengurutan stabil
+  const dir = _rekapanState.sortDir === 'asc' ? 1 : -1;
+  filtered.sort((a, b) => {
+    switch (_rekapanState.sortField) {
+      case 'pelanggan':
+        return a.pelanggan.localeCompare(b.pelanggan, 'id', { sensitivity: 'base' }) * dir;
+      case 'barang':
+        return a.nama_barang.localeCompare(b.nama_barang, 'id', { sensitivity: 'base' }) * dir;
+      case 'subtotal':
+        return (a.subtotal - b.subtotal) * dir;
+      default:
+        return (new Date(a.waktu || 0).getTime() - new Date(b.waktu || 0).getTime()) * dir;
+    }
+  });
+
+  if (!options.noCache) {
+    _rekapanState.lastRows = filtered;
+  }
+  return filtered;
+}
+
+// ============================================================================
+// RENDER MODE REKAPAN PENJUALAN (STRIKT SATU TAG <thead> & SATU TAG <tbody>)
+// ============================================================================
+function _updateRekapanKpiLive() {
+  const rows = _rekapanState.lastRows || [];
+  let totalQty = 0;
+  let totalOmset = 0;
+  rows.forEach((r) => {
+    totalQty += Number(r.qty || 0);
+    const edited = _rekapanState.editedPrices.get(r.rowKey);
+    const effPrice = edited ? Number(edited.newPrice) : Number(r.harga || 0);
+    totalOmset += Number(r.qty || 0) * effPrice;
+  });
+
+  const elRows = document.getElementById('rk-kpi-rows');
+  const elQty = document.getElementById('rk-kpi-qty');
+  const elOmset = document.getElementById('rk-kpi-omset');
+  const elEdited = document.getElementById('rk-kpi-edited');
+
+  if (elRows) elRows.textContent = rows.length.toLocaleString('id-ID');
+  if (elQty) elQty.textContent = totalQty.toLocaleString('id-ID');
+  if (elOmset) elOmset.textContent = _rxRp(totalOmset);
+  if (elEdited) elEdited.textContent = `${_rekapanState.selectedKeys.size} / ${_rekapanState.editedPrices.size}`;
+}
+
+function renderRekapanPenjualan(targetContainer = null, rowsOverride = null) {
+  const container = (typeof targetContainer === 'string')
+    ? document.getElementById(targetContainer)
+    : (targetContainer || document.getElementById('riwayat-list-container') || document.getElementById('menu-container'));
+  if (!container) return;
+
+  const rows = getProcessedRekapanRows(rowsOverride);
+  const validKeys = new Set(rows.map((r) => r.rowKey));
+  // Bersihkan key terpilih yang sudah tidak ada di daftar terfilter
+  Array.from(_rekapanState.selectedKeys).forEach((k) => {
+    if (!validKeys.has(k)) _rekapanState.selectedKeys.delete(k);
+  });
+
+  const rowsHtml = rows.length
+    ? rows.map((r) => {
+        const edited = _rekapanState.editedPrices.get(r.rowKey);
+        const effPrice = edited ? Number(edited.newPrice) : Number(r.harga || 0);
+        const effSubtotal = Number(r.qty || 0) * effPrice;
+        const isChecked = _rekapanState.selectedKeys.has(r.rowKey);
+        const isDirty = Boolean(edited && edited.newPrice !== edited.oldPrice);
+        const rowBg = isDirty ? 'bg-amber-50/70' : (isChecked ? 'bg-blue-50/50' : 'hover:bg-slate-50');
+        const inputBorder = isDirty
+          ? 'border-amber-400 bg-amber-50 text-amber-900 ring-1 ring-amber-300'
+          : 'border-slate-200 bg-white text-slate-800';
+
+        const custBadge = r.is_toko
+          ? `<span class="ml-1 inline-flex px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-[9px] font-black uppercase">TOKO</span>`
+          : '';
+        const diffNote = isDirty
+          ? `<span class="rk-diff-note block text-[9px] font-bold text-amber-700 mt-0.5">Asal: ${_rxEsc(_rxRp(r.harga_asli, false))}</span>`
+          : `<span class="rk-diff-note hidden block text-[9px] font-bold text-amber-700 mt-0.5"></span>`;
+
+        return [
+          `<tr class="border-b border-slate-100 transition-colors ${rowBg}" data-row-key="${_rxAttr(r.rowKey)}">`,
+          '  <td class="px-3 py-2.5 text-center align-top">',
+          `    <input type="checkbox" class="rekapan-row-check w-4 h-4 accent-blue-600 rounded cursor-pointer mt-1" data-row-key="${_rxAttr(r.rowKey)}" ${isChecked ? 'checked' : ''} ${!r.has_detail_array ? 'disabled title="Transaksi tanpa rincian item detail_json"' : ''} onchange="syncCheckboxes(this)">`,
+          '  </td>',
+          '  <td class="px-3 py-2.5 align-top whitespace-nowrap">',
+          `    <div class="text-xs font-bold text-slate-700">${_rxEsc(r.tgl_label)}</div>`,
+          `    <div class="text-[10px] font-mono text-slate-400">${_rxEsc(r.trx_id)}</div>`,
+          '  </td>',
+          '  <td class="px-3 py-2.5 align-top min-w-[140px]">',
+          `    <div class="text-xs font-bold text-slate-800 uppercase leading-snug">${_rxEsc(r.pelanggan)}${custBadge}</div>`,
+          r.toko_nama ? `    <div class="text-[10px] text-slate-400 mt-0.5">${_rxEsc(r.toko_nama)}</div>` : '',
+          '  </td>',
+          '  <td class="px-3 py-2.5 align-top min-w-[170px]">',
+          `    <div class="text-xs font-bold text-slate-800 uppercase leading-snug">${_rxEsc(r.nama_barang)}</div>`,
+          r.kategori ? `    <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[9px] font-bold uppercase">${_rxEsc(r.kategori)}</span>` : '',
+          '  </td>',
+          '  <td class="px-3 py-2.5 text-center align-top whitespace-nowrap">',
+          `    <span class="inline-flex px-2 py-0.5 rounded-lg bg-slate-100 text-xs font-black text-slate-700 tabular-nums">${r.qty}</span>`,
+          '  </td>',
+          '  <td class="px-3 py-2.5 text-right align-top min-w-[128px]">',
+          `    <input type="text" inputmode="numeric" value="${effPrice > 0 ? _rxMask(effPrice) : ''}"`,
+          `      class="rk-price-input w-28 px-2.5 py-1.5 rounded-lg border text-xs font-bold font-mono text-right outline-none focus:ring-2 focus:ring-blue-500 ${inputBorder}"`,
+          `      data-row-key="${_rxAttr(r.rowKey)}"`,
+          `      data-trx-id="${_rxAttr(r.trx_id)}"`,
+          `      data-item-index="${r.item_index}"`,
+          `      data-orig-price="${r.harga_asli}"`,
+          `      data-qty="${r.qty}"`,
+          `      data-stok-id="${_rxAttr(r.stok_id ?? '')}"`,
+          `      data-nama-barang="${_rxAttr(r.nama_barang)}"`,
+          `      data-pelanggan="${_rxAttr(r.pelanggan)}"`,
+          `      data-is-toko="${r.is_toko ? '1' : '0'}"`,
+          `      data-kode-toko="${_rxAttr(r.kode_toko)}"`,
+          `      ${!r.has_detail_array ? 'disabled' : ''}`,
+          '      oninput="markPriceEdited(this)">',
+          `    ${diffNote}`,
+          '  </td>',
+          '  <td class="px-3 py-2.5 text-right align-top whitespace-nowrap">',
+          `    <span class="rk-subtotal-cell text-xs font-black font-mono tabular-nums text-slate-800">${_rxEsc(_rxRp(effSubtotal))}</span>`,
+          '  </td>',
+          '  <td class="px-3 py-2.5 align-top whitespace-nowrap">',
+          `    <span class="inline-flex px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold">${_rxEsc(r.metode_label)}</span>`,
+          '  </td>',
+          '  <td class="px-3 py-2.5 text-center align-top whitespace-nowrap">',
+          `    <button type="button" onclick="shareNotaJPG('${_rxAttr(r.trx_id)}')" title="Bagikan Nota JPG" class="inline-flex items-center justify-center p-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 transition-all active:scale-95">`,
+          '      <i data-lucide="image" class="w-3.5 h-3.5"></i>',
+          '    </button>',
+          '  </td>',
+          '</tr>'
+        ].join('\n');
+      }).join('\n')
+    : '<tr><td colspan="9" class="py-10 px-4 text-center text-xs font-medium text-slate-400">Tidak ada item penjualan pada periode / filter saat ini.</td></tr>';
+
+  const sortValue = `${_rekapanState.sortField}_${_rekapanState.sortDir}`;
+
+  // PENTING: Hanya SATU tag <thead> dan SATU tag <tbody> di dalam tabel ini
+  container.innerHTML = [
+    '<div class="space-y-3">',
+    '  <div class="grid grid-cols-2 lg:grid-cols-4 gap-2.5">',
+    '    <div class="modern-card p-3.5">',
+    '      <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Baris Item</p>',
+    '      <p id="rk-kpi-rows" class="text-lg font-black font-mono text-slate-800 mt-0.5">0</p>',
+    '    </div>',
+    '    <div class="modern-card p-3.5">',
+    '      <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Qty</p>',
+    '      <p id="rk-kpi-qty" class="text-lg font-black font-mono text-blue-700 mt-0.5">0</p>',
+    '    </div>',
+    '    <div class="modern-card p-3.5">',
+    '      <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Nilai Rekapan</p>',
+    '      <p id="rk-kpi-omset" class="text-lg font-black font-mono text-emerald-700 mt-0.5">Rp 0</p>',
+    '    </div>',
+    '    <div class="modern-card p-3.5">',
+    '      <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Terpilih / Diedit</p>',
+    '      <p id="rk-kpi-edited" class="text-lg font-black font-mono text-amber-600 mt-0.5">0 / 0</p>',
+    '    </div>',
+    '  </div>',
+    '',
+    '  <div class="modern-card p-3 sm:p-4 space-y-3">',
+    '    <div class="flex flex-col xl:flex-row gap-2.5 xl:items-center justify-between">',
+    '      <div class="flex flex-wrap items-center gap-2 flex-1 min-w-0">',
+    '        <div class="relative flex-1 min-w-[180px] max-w-xs">',
+    '          <i data-lucide="search" class="absolute left-3 top-2.5 w-3.5 h-3.5 text-slate-400"></i>',
+    `          <input type="text" id="rk-local-search" value="${_rxAttr(_rekapanState.filterKeyword)}" oninput="setRekapanFilterKeyword(this.value)" placeholder="Filter item / pelanggan..." class="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs outline-none focus:ring-2 focus:ring-blue-500">`,
+    '        </div>',
+    `        <button type="button" onclick="toggleRekapanTokoOnly()" class="px-3 py-2 rounded-xl border text-xs font-bold transition-all ${_rekapanState.filterTokoOnly ? 'bg-amber-500 text-white border-amber-500' : 'bg-white text-slate-600 border-slate-200 hover:bg-amber-50'}">Hanya TOKO</button>`,
+    '        <select onchange="setRekapanSort(this.value)" class="px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold outline-none focus:ring-2 focus:ring-blue-500">',
+    `          <option value="waktu_desc" ${sortValue === 'waktu_desc' ? 'selected' : ''}>Terbaru</option>`,
+    `          <option value="waktu_asc" ${sortValue === 'waktu_asc' ? 'selected' : ''}>Terlama</option>`,
+    `          <option value="pelanggan_asc" ${sortValue === 'pelanggan_asc' ? 'selected' : ''}>Pelanggan A–Z</option>`,
+    `          <option value="barang_asc" ${sortValue === 'barang_asc' ? 'selected' : ''}>Barang A–Z</option>`,
+    `          <option value="subtotal_desc" ${sortValue === 'subtotal_desc' ? 'selected' : ''}>Subtotal Terbesar</option>`,
+    '        </select>',
+    '        <label class="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 cursor-pointer px-2">',
+    `          <input type="checkbox" id="rk-lock-toko-price" class="w-3.5 h-3.5 accent-amber-500" ${_rekapanState.lockTokoPrice ? 'checked' : ''} onchange="_rekapanState.lockTokoPrice = this.checked">`,
+    '          <span>Kunci ke harga_toko</span>',
+    '        </label>',
+    '      </div>',
+    '      <div class="flex flex-wrap items-center gap-2 shrink-0">',
+    '        <button type="button" id="btn-rekapan-update-selected" onclick="prosesUpdateTerpilihLangsung()" disabled class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs font-black transition-all active:scale-95 shadow-sm">',
+    '          <i data-lucide="save" class="w-3.5 h-3.5"></i>',
+    '          <span id="rk-btn-update-label">Update Terpilih (0)</span>',
+    '        </button>',
+    '        <button type="button" onclick="salinRekapanKeClipboard()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-bold transition-all active:scale-95">',
+    '          <i data-lucide="copy" class="w-3.5 h-3.5"></i><span>Salin</span>',
+    '        </button>',
+    '        <button type="button" onclick="kirimRekapanKeSpreadsheet()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-700 border border-teal-200 text-xs font-bold transition-all active:scale-95">',
+    '          <i data-lucide="send" class="w-3.5 h-3.5"></i><span>Spreadsheet</span>',
+    '        </button>',
+    '        <button type="button" onclick="downloadExcel()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-all active:scale-95 shadow-sm">',
+    '          <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5"></i><span>Excel</span>',
+    '        </button>',
+    '      </div>',
+    '    </div>',
+    '',
+    '    <div class="overflow-x-auto custom-scrollbar rounded-2xl border border-slate-200 bg-white">',
+    '      <table id="rekapan-table" class="w-full text-left border-collapse">',
+    '        <thead>',
+    '          <tr class="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">',
+    '            <th class="px-3 py-3 text-center w-10"><input type="checkbox" id="rekapan-check-all" data-role="check-all" class="w-4 h-4 accent-blue-600 rounded cursor-pointer" onchange="syncCheckboxes(this)"></th>',
+    '            <th class="px-3 py-3">Tanggal / ID</th>',
+    '            <th class="px-3 py-3">Pelanggan</th>',
+    '            <th class="px-3 py-3">Barang / Jasa</th>',
+    '            <th class="px-3 py-3 text-center">Qty</th>',
+    '            <th class="px-3 py-3 text-right">Harga Satuan</th>',
+    '            <th class="px-3 py-3 text-right">Subtotal</th>',
+    '            <th class="px-3 py-3">Metode</th>',
+    '            <th class="px-3 py-3 text-center">Nota</th>',
+    '          </tr>',
+    '        </thead>',
+    `        <tbody id="rekapan-table-body">${rowsHtml}</tbody>`,
+    '      </table>',
+    '    </div>',
+    '  </div>',
+    '</div>'
+  ].join('\n');
+
+  syncCheckboxes(null);
+  _updateRekapanKpiLive();
+  if (typeof refreshIcons === 'function') refreshIcons(container);
+}
+
+function setRekapanFilterKeyword(val) {
+  _rekapanState.filterKeyword = String(val || '');
+  renderRekapanPenjualan();
+  const inp = document.getElementById('rk-local-search');
+  if (inp) {
+    inp.focus();
+    const len = inp.value.length;
+    inp.setSelectionRange(len, len);
+  }
+}
+
+function toggleRekapanTokoOnly() {
+  _rekapanState.filterTokoOnly = !_rekapanState.filterTokoOnly;
+  renderRekapanPenjualan();
+}
+
+function setRekapanSort(value) {
+  const parts = String(value || 'waktu_desc').split('_');
+  _rekapanState.sortField = parts[0] || 'waktu';
+  _rekapanState.sortDir = parts[1] === 'asc' ? 'asc' : 'desc';
+  renderRekapanPenjualan();
+}
+
+// ============================================================================
+// SYNC CHECKBOXES & MARK PRICE EDITED
+// ============================================================================
+function syncCheckboxes(triggerEl = null) {
+  const master = document.getElementById('rekapan-check-all');
+  const rowChecks = Array.from(document.querySelectorAll('.rekapan-row-check:not(:disabled)'));
+
+  if (triggerEl && (triggerEl === master || triggerEl.getAttribute('data-role') === 'check-all')) {
+    const checkAll = Boolean(triggerEl.checked);
+    rowChecks.forEach((chk) => {
+      chk.checked = checkAll;
+      const key = chk.getAttribute('data-row-key');
+      if (!key) return;
+      if (checkAll) {
+        _rekapanState.selectedKeys.add(key);
+      } else {
+        _rekapanState.selectedKeys.delete(key);
+      }
+      const tr = chk.closest('tr');
+      if (tr && !_rekapanState.editedPrices.has(key)) {
+        tr.classList.toggle('bg-blue-50/50', checkAll);
+      }
+    });
+  } else if (triggerEl && triggerEl.classList && triggerEl.classList.contains('rekapan-row-check')) {
+    const key = triggerEl.getAttribute('data-row-key');
+    if (key) {
+      if (triggerEl.checked) {
+        _rekapanState.selectedKeys.add(key);
+      } else {
+        _rekapanState.selectedKeys.delete(key);
+      }
+      const tr = triggerEl.closest('tr');
+      if (tr && !_rekapanState.editedPrices.has(key)) {
+        tr.classList.toggle('bg-blue-50/50', triggerEl.checked);
+      }
+    }
+  }
+
+  // Perbarui status checkbox header (checked / indeterminate)
+  if (master) {
+    const checkedCount = rowChecks.filter((c) => c.checked).length;
+    if (rowChecks.length === 0) {
+      master.checked = false;
+      master.indeterminate = false;
+    } else if (checkedCount === rowChecks.length) {
+      master.checked = true;
+      master.indeterminate = false;
+    } else if (checkedCount > 0) {
+      master.checked = false;
+      master.indeterminate = true;
+    } else {
+      master.checked = false;
+      master.indeterminate = false;
+    }
+  }
+
+  // Hitung berapa baris yang memiliki perubahan harga aktif
+  const editedSelectedCount = Array.from(_rekapanState.selectedKeys)
+    .filter((k) => _rekapanState.editedPrices.has(k)).length;
+  const totalEdited = _rekapanState.editedPrices.size;
+  const activeCount = editedSelectedCount > 0 ? editedSelectedCount : totalEdited;
+
+  const btn = document.getElementById('btn-rekapan-update-selected');
+  const lbl = document.getElementById('rk-btn-update-label');
+  if (lbl) lbl.textContent = `Update Terpilih (${activeCount})`;
+  if (btn) btn.disabled = (activeCount <= 0 || _rekapanState.isUpdating);
+
+  _updateRekapanKpiLive();
+}
+
+function markPriceEdited(inputEl) {
+  if (!inputEl) return;
+  _rxMask(inputEl);
+
+  const rowKey = inputEl.getAttribute('data-row-key') || '';
+  const trxId = inputEl.getAttribute('data-trx-id') || '';
+  const itemIndex = parseInt(inputEl.getAttribute('data-item-index') || '0', 10);
+  const oldPrice = _rxUnmask(inputEl.getAttribute('data-orig-price') || 0);
+  const qty = Math.max(0, Number(inputEl.getAttribute('data-qty') || 0));
+  const stokId = inputEl.getAttribute('data-stok-id') || null;
+  const namaBarang = inputEl.getAttribute('data-nama-barang') || '';
+  const pelanggan = inputEl.getAttribute('data-pelanggan') || '';
+  const isToko = inputEl.getAttribute('data-is-toko') === '1';
+  const kodeToko = inputEl.getAttribute('data-kode-toko') || '';
+  const newPrice = Math.max(0, _rxUnmask(inputEl.value));
+
+  const tr = inputEl.closest('tr');
+  const subCell = tr?.querySelector('.rk-subtotal-cell');
+  const diffNote = tr?.querySelector('.rk-diff-note');
+  const rowChk = tr?.querySelector('.rekapan-row-check');
+
+  if (subCell) {
+    subCell.textContent = _rxRp(qty * newPrice);
+  }
+
+  if (newPrice !== oldPrice) {
+    _rekapanState.editedPrices.set(rowKey, {
+      rowKey,
+      trxId,
+      itemIndex,
+      oldPrice,
+      newPrice,
+      stokId: stokId || null,
+      namaBarang,
+      qty,
+      pelanggan,
+      isToko,
+      kodeToko
+    });
+
+    inputEl.classList.remove('border-slate-200', 'bg-white', 'text-slate-800');
+    inputEl.classList.add('border-amber-400', 'bg-amber-50', 'text-amber-900', 'ring-1', 'ring-amber-300');
+    if (tr) {
+      tr.classList.add('bg-amber-50/70');
+      tr.classList.remove('bg-blue-50/50');
+    }
+    if (diffNote) {
+      diffNote.textContent = `Asal: ${_rxRp(oldPrice, false)}`;
+      diffNote.classList.remove('hidden');
+    }
+    if (rowChk && !rowChk.disabled) {
+      rowChk.checked = true;
+      _rekapanState.selectedKeys.add(rowKey);
+    }
+  } else {
+    _rekapanState.editedPrices.delete(rowKey);
+    inputEl.classList.add('border-slate-200', 'bg-white', 'text-slate-800');
+    inputEl.classList.remove('border-amber-400', 'bg-amber-50', 'text-amber-900', 'ring-1', 'ring-amber-300');
+    if (tr) tr.classList.remove('bg-amber-50/70');
+    if (diffNote) diffNote.classList.add('hidden');
+  }
+
+  syncCheckboxes(null);
+}
+
+// ============================================================================
+// PROSES UPDATE HARGA MASSAL LANGSUNG KE SUPABASE (transaksi + stok.harga_toko)
+// ============================================================================
+async function prosesUpdateTerpilihLangsung() {
+  if (_rekapanState.isUpdating) return false;
+  if (!supabaseClient) {
+    _rxToast('error', 'Perangkat sedang offline. Tidak dapat memperbarui harga.');
+    return false;
+  }
+
+  const checkedEdits = Array.from(_rekapanState.selectedKeys)
+    .map((k) => _rekapanState.editedPrices.get(k))
+    .filter(Boolean);
+
+  const targets = checkedEdits.length > 0
+    ? checkedEdits
+    : Array.from(_rekapanState.editedPrices.values());
+
+  if (!targets.length) {
+    _rxToast('warning', 'Belum ada perubahan harga yang siap diperbarui.');
+    return false;
+  }
+
+  const invalidZero = targets.find((t) => Number(t.newPrice || 0) <= 0);
+  if (invalidZero) {
+    _rxToast('warning', `Harga baru untuk "${invalidZero.namaBarang}" harus lebih dari Rp 0.`);
+    return false;
+  }
+
+  // Kelompokkan berdasarkan trxId
+  const byTrx = new Map();
+  targets.forEach((t) => {
+    if (!byTrx.has(t.trxId)) byTrx.set(t.trxId, []);
+    byTrx.get(t.trxId).push(t);
+  });
+
+  const lockToko = Boolean(_rekapanState.lockTokoPrice);
+  const tokoTargets = lockToko ? targets.filter((t) => t.isToko && t.kodeToko && t.stokId) : [];
+
+  if (window.Swal && typeof window.Swal.fire === 'function') {
+    const res = await window.Swal.fire({
+      title: 'Update Harga Terpilih?',
+      html: [
+        '<div class="text-left text-xs space-y-1.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200 mt-2">',
+        `  <p>Jumlah item diubah: <b>${targets.length} item</b></p>`,
+        `  <p>Transaksi terdampak: <b>${byTrx.size} transaksi</b></p>`,
+        `  <p>Kunci harga khusus toko (stok): <b>${tokoTargets.length > 0 ? tokoTargets.length + ' item' : 'Tidak'}</b></p>`,
+        '</div>'
+      ].join('\n'),
+      icon: 'question',
+      showCancelButton: true,
+      confirmButtonText: 'Ya, Perbarui Sekarang',
+      cancelButtonText: 'Batal',
+      confirmButtonColor: '#d97706',
+      customClass: { popup: 'rounded-3xl' }
+    });
+    if (!res.isConfirmed) return false;
+  }
+
+  _rekapanState.isUpdating = true;
+  syncCheckboxes(null);
+  if (typeof showLoading === 'function') showLoading('Memperbarui harga transaksi...');
+
+  let okTrx = 0;
+  let failTrx = 0;
+  let lockedCount = 0;
+  const processedKeys = [];
+
+  try {
+    const sourceRows = _rxGetSourceTransactions(window.allTransactions);
+
+    for (const [trxId, edits] of byTrx.entries()) {
+      try {
+        let trxRow = sourceRows.find((r) => String(r.id) === String(trxId));
+        if (!trxRow) {
+          const { data: freshRow, error: fetchErr } = await supabaseClient
+            .from('transaksi')
+            .select('*')
+            .eq('id', trxId)
+            .single();
+          if (fetchErr || !freshRow) throw new Error(`Transaksi ${trxId} tidak ditemukan.`);
+          trxRow = freshRow;
+        }
+
+        const { items, shape, detail } = _rxExtractItems(trxRow);
+        if (!items.length || shape === 'none') {
+          throw new Error(`Transaksi ${trxId} tidak memiliki array item pada detail_json.`);
+        }
+
+        const clonedItems = items.map((it) => ({ ...it }));
+        let oldItemsSum = 0;
+        clonedItems.forEach((it) => {
+          const q = Math.max(0, Number(it.qty ?? it.jumlah ?? 1));
+          const h = Math.max(0, Number(it.harga ?? it.harga_satuan ?? 0));
+          oldItemsSum += Number(it.subtotal ?? (q * h));
+        });
+
+        edits.forEach((ed) => {
+          if (clonedItems[ed.itemIndex]) {
+            const qty = Math.max(0, Number(clonedItems[ed.itemIndex].qty ?? clonedItems[ed.itemIndex].jumlah ?? ed.qty ?? 1));
+            clonedItems[ed.itemIndex].harga = ed.newPrice;
+            if ('harga_satuan' in clonedItems[ed.itemIndex]) {
+              clonedItems[ed.itemIndex].harga_satuan = ed.newPrice;
+            }
+            clonedItems[ed.itemIndex].subtotal = qty * ed.newPrice;
+          }
+        });
+
+        const newItemsSum = clonedItems.reduce((sum, it) => {
+          const q = Math.max(0, Number(it.qty ?? it.jumlah ?? 1));
+          const h = Math.max(0, Number(it.harga ?? it.harga_satuan ?? 0));
+          return sum + (q * h);
+        }, 0);
+
+        const diskon = Math.max(0, Number(trxRow.diskon ?? detail?.diskon ?? 0));
+        const newTotal = Math.max(0, newItemsSum - diskon);
+        const oldTotal = Math.max(0, Number(detail?.total ?? (oldItemsSum - diskon)));
+        const oldMasuk = Number(trxRow.masuk || 0);
+        const wasPaidInFull = (Number(detail?.sisa ?? 0) <= 0) && Math.abs(oldMasuk - oldTotal) <= 1;
+
+        let nextDetail = null;
+        if (shape === 'array') {
+          nextDetail = clonedItems;
+        } else {
+          const key = shape === 'barang' ? 'barang' : 'items';
+          nextDetail = {
+            ...detail,
+            [key]: clonedItems,
+            subtotal: newItemsSum,
+            total: newTotal,
+            sisa: wasPaidInFull ? 0 : Math.max(0, newTotal - oldMasuk)
+          };
+        }
+
+        const updatePatch = { detail_json: nextDetail };
+        if (wasPaidInFull && Number(trxRow.masuk || 0) >= 0) {
+          updatePatch.masuk = newTotal;
+        }
+
+        const { error: updErr } = await supabaseClient
+          .from('transaksi')
+          .update(updatePatch)
+          .eq('id', trxId);
+
+        if (updErr) throw updErr;
+
+        okTrx += 1;
+        edits.forEach((ed) => processedKeys.push(ed.rowKey));
+      } catch (err) {
+        failTrx += 1;
+        console.error(`[rekapan-export] Gagal update ${trxId}:`, err);
+      }
+    }
+
+    // Sinkronisasi opsional ke JSONB stok.harga_toko untuk pelanggan TOKO
+    if (lockToko && tokoTargets.length > 0) {
+      const latestPerStock = new Map();
+      tokoTargets.forEach((t) => {
+        latestPerStock.set(`${t.stokId}::${t.kodeToko}`, t);
+      });
+
+      for (const entry of latestPerStock.values()) {
+        try {
+          let stockRow = (typeof getStockById === 'function') ? getStockById(entry.stokId) : null;
+          if (!stockRow) {
+            const { data } = await supabaseClient.from('stok').select('*').eq('id', entry.stokId).single();
+            stockRow = data;
+          }
+          if (!stockRow) continue;
+
+          const currentMap = (typeof parseHargaTokoMap === 'function')
+            ? parseHargaTokoMap(stockRow.harga_toko)
+            : (stockRow.harga_toko && typeof stockRow.harga_toko === 'object' ? { ...stockRow.harga_toko } : {});
+          const nextMap = { ...currentMap, [entry.kodeToko]: Math.round(Number(entry.newPrice)) };
+
+          const { data: updatedStock, error: stErr } = await supabaseClient
+            .from('stok')
+            .update({ harga_toko: nextMap })
+            .eq('id', stockRow.id)
+            .select()
+            .single();
+
+          if (!stErr && updatedStock) {
+            lockedCount += 1;
+            if (typeof productMaster !== 'undefined' && Array.isArray(productMaster)) {
+              productMaster = productMaster.map((p) => (String(p.id) === String(updatedStock.id) ? updatedStock : p));
+              if (typeof allProducts !== 'undefined') allProducts = productMaster;
+            }
+          }
+        } catch (err) {
+          console.warn('[rekapan-export] Gagal update stok.harga_toko:', err);
+        }
+      }
+    }
+
+    processedKeys.forEach((k) => {
+      _rekapanState.editedPrices.delete(k);
+      _rekapanState.selectedKeys.delete(k);
+    });
+
+    if (typeof fetchTransactions === 'function') {
+      await fetchTransactions({ force: true, silent: true });
+    }
+    if (typeof window.fetchBalances === 'function') {
+      window.fetchBalances({ silent: true }).catch(() => {});
+    }
+    renderRekapanPenjualan();
+
+    const msg = `Berhasil memperbarui ${okTrx} transaksi` +
+      (lockedCount > 0 ? `, ${lockedCount} harga toko dikunci` : '') +
+      (failTrx > 0 ? ` (${failTrx} gagal)` : '') + '.';
+    _rxToast(failTrx > 0 ? 'warning' : 'success', msg, 4000);
+    return okTrx > 0;
+  } finally {
+    _rekapanState.isUpdating = false;
+    if (typeof hideLoading === 'function') hideLoading();
+    syncCheckboxes(null);
+  }
+}
+
+// ============================================================================
+// KIRIM REKAPAN KE SPREADSHEET (URL DARI getSetting('apps_script_url'))
+// ============================================================================
+async function kirimRekapanKeSpreadsheet() {
+  const url = String((typeof getSetting === 'function' ? getSetting('apps_script_url', '') : '') || '').trim();
+  if (!url || !/^https?:\/\//i.test(url)) {
+    const msg = 'URL Apps Script belum dikonfigurasi. Isi key "apps_script_url" pada tabel app_settings di Supabase terlebih dahulu.';
+    if (window.Swal) {
+      await window.Swal.fire({ icon: 'warning', title: 'Konfigurasi Belum Lengkap', text: msg, confirmButtonColor: '#2563eb' });
+    } else {
+      _rxToast('warning', msg, 4500);
+    }
+    return false;
+  }
+
+  const rows = getProcessedRekapanRows();
+  if (!rows.length) {
+    _rxToast('warning', 'Tidak ada baris rekapan untuk dikirim.');
+    return false;
+  }
+
+  const shop = _rxGetActiveShop();
+  const totalQty = rows.reduce((s, r) => s + Number(r.qty || 0), 0);
+  const totalOmset = rows.reduce((s, r) => s + Number(r.subtotal || 0), 0);
+  const periodLabel = _rxGetPeriodLabel();
+
+  let hostLabel = url;
+  try { hostLabel = new URL(url).hostname; } catch (_) {}
+
+  if (window.Swal && typeof window.Swal.fire === 'function') {
+    const confirmRes = await window.Swal.fire({
+      title: 'Kirim Rekapan ke Spreadsheet?',
+      html: [
+        '<div class="text-left text-xs space-y-1.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200 mt-2">',
+        `  <p>Cabang: <b>${_rxEsc(shop?.label_tampil || 'Semua')}</b></p>`,
+        `  <p>Periode: <b>${_rxEsc(periodLabel)}</b></p>`,
+        `  <p>Total Item: <b>${rows.length} baris (${totalQty} qty)</b></p>`,
+        `  <p>Total Omset: <b class="text-emerald-700">${_rxEsc(_rxRp(totalOmset))}</b></p>`,
+        `  <p>Tujuan: <span class="font-mono text-[11px]">${_rxEsc(hostLabel)}</span></p>`,
+        '</div>'
+      ].join('\n'),
+      icon: 'question',
+      showCancelButton: true,
+      confirmButtonText: 'Kirim Sekarang',
+      cancelButtonText: 'Batal',
+      confirmButtonColor: '#0d9488',
+      customClass: { popup: 'rounded-3xl' }
+    });
+    if (!confirmRes.isConfirmed) return false;
+  }
+
+  const payload = {
+    action: 'sync_rekapan',
+    source: 'kasir-modern',
+    sent_at: new Date().toISOString(),
+    toko_kode: shop?.kode || null,
+    toko_nama: shop?.label_tampil || shop?.nama || '',
+    periode: periodLabel,
+    date_start: (typeof _riwayatState !== 'undefined') ? _riwayatState.dateStart : '',
+    date_end: (typeof _riwayatState !== 'undefined') ? _riwayatState.dateEnd : '',
+    total_baris: rows.length,
+    total_qty: totalQty,
+    total_omset: totalOmset,
+    rows: rows.map((r) => ({
+      trx_id: r.trx_id,
+      waktu: r.waktu,
+      tanggal: r.tgl_label,
+      pelanggan: r.pelanggan,
+      is_toko: r.is_toko,
+      kode_toko: r.kode_toko,
+      nama_barang: r.nama_barang,
+      kategori: r.kategori,
+      qty: r.qty,
+      harga: r.harga,
+      subtotal: r.subtotal,
+      metode: r.metode,
+      toko: r.toko_nama
+    }))
+  };
+
+  if (typeof showLoading === 'function') showLoading('Mengirim ke Spreadsheet...');
+  try {
+    // text/plain menghindari CORS preflight OPTIONS pada Google Apps Script Web App
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(payload)
+    });
+
+    let resultText = '';
+    try { resultText = await response.text(); } catch (_) {}
+
+    if (!response.ok) {
+      throw new Error(`Server merespons status ${response.status}`);
+    }
+
+    let parsed = null;
+    try { parsed = resultText ? JSON.parse(resultText) : null; } catch (_) {}
+    if (parsed && parsed.success === false) {
+      throw new Error(parsed.message || parsed.error || 'Apps Script menolak permintaan.');
+    }
+
+    _rxToast('success', parsed?.message || `Rekapan (${rows.length} baris) berhasil dikirim ke Spreadsheet!`);
+    return parsed || true;
+  } catch (err) {
+    console.warn('[rekapan-export] kirimRekapanKeSpreadsheet error:', err);
+    // Fallback mode no-cors bila browser memblokir pembacaan respons Apps Script
+    if (err instanceof TypeError && window.Swal) {
+      const retry = await window.Swal.fire({
+        icon: 'info',
+        title: 'Kirim Tanpa Balasan CORS?',
+        text: 'Browser membatasi pembacaan balasan dari Google Apps Script. Coba kirim ulang dalam mode no-cors? Setelah itu periksa langsung Spreadsheet Anda.',
+        showCancelButton: true,
+        confirmButtonText: 'Kirim Ulang (no-cors)',
+        cancelButtonText: 'Tutup',
+        confirmButtonColor: '#0d9488',
+        customClass: { popup: 'rounded-3xl' }
+      });
+      if (retry.isConfirmed) {
+        await fetch(url, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(payload)
+        });
+        _rxToast('info', 'Permintaan dikirim (no-cors). Cek Spreadsheet untuk memverifikasi.');
+        return true;
+      }
+    } else {
+      _rxToast('error', `Gagal kirim ke Spreadsheet: ${err.message}`, 4000);
+    }
+    return false;
+  } finally {
+    if (typeof hideLoading === 'function') hideLoading();
+  }
+}
+
+// ============================================================================
+// SALIN REKAPAN KE CLIPBOARD (TSV SPREADSHEET ATAU TEKS WHATSAPP)
+// ============================================================================
+async function _rxCopyText(text, successMsg) {
+  if (typeof clipboard === 'function') {
+    await clipboard(text, successMsg);
+    return true;
+  }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    _rxToast('success', successMsg);
+    return true;
+  } catch (err) {
+    _rxToast('error', 'Gagal menyalin ke clipboard.');
+    return false;
+  }
+}
+
+async function salinRekapanKeClipboard(formatMode = null) {
+  const rows = getProcessedRekapanRows();
+  if (!rows.length) {
+    _rxToast('warning', 'Tidak ada data rekapan untuk disalin.');
+    return false;
+  }
+
+  let mode = formatMode;
+  if (!mode && window.Swal && typeof window.Swal.fire === 'function') {
+    const pick = await window.Swal.fire({
+      title: 'Pilih Format Salin',
+      text: `${rows.length} baris rekapan siap disalin.`,
+      showDenyButton: true,
+      showCancelButton: true,
+      confirmButtonText: 'Tabel (Excel / Sheets)',
+      denyButtonText: 'Teks WhatsApp',
+      cancelButtonText: 'Batal',
+      confirmButtonColor: '#059669',
+      denyButtonColor: '#2563eb',
+      customClass: { popup: 'rounded-3xl' }
+    });
+    if (pick.isDismissed) return false;
+    mode = pick.isConfirmed ? 'tsv' : 'wa';
+  }
+  if (!mode) mode = 'tsv';
+
+  const cleanTab = (v) => String(v ?? '').replace(/[\t\r\n]+/g, ' ').trim();
+
+  if (mode === 'wa') {
+    const shop = _rxGetActiveShop();
+    const totalQty = rows.reduce((s, r) => s + Number(r.qty || 0), 0);
+    const totalOmset = rows.reduce((s, r) => s + Number(r.subtotal || 0), 0);
+    const lines = [
+      `*REKAPAN PENJUALAN${shop?.label_tampil ? ' - ' + shop.label_tampil.toUpperCase() : ''}*`,
+      `Periode: ${_rxGetPeriodLabel()}`,
+      ''
+    ];
+    rows.forEach((r, idx) => {
+      lines.push(`${idx + 1}. ${r.tgl_label} | ${r.pelanggan} | ${r.nama_barang} (${r.qty} x ${_rxRp(r.harga, false)}) = *${_rxRp(r.subtotal)}*`);
+    });
+    lines.push('');
+    lines.push(`Total Qty: *${totalQty}*`);
+    lines.push(`*TOTAL OMSET: ${_rxRp(totalOmset)}*`);
+    const text = lines.join('\n');
+    await _rxCopyText(text, 'Rekapan format WhatsApp disalin!');
+    return text;
+  }
+
+  const header = ['Tanggal', 'ID Transaksi', 'Pelanggan', 'Kategori', 'Nama Barang', 'Qty', 'Harga Satuan', 'Subtotal', 'Metode', 'Cabang'].join('\t');
+  const body = rows.map((r) => [
+    cleanTab(r.tgl_label),
+    cleanTab(r.trx_id),
+    cleanTab(r.pelanggan),
+    cleanTab(r.kategori),
+    cleanTab(r.nama_barang),
+    Number(r.qty || 0),
+    Number(r.harga || 0),
+    Number(r.subtotal || 0),
+    cleanTab(r.metode_label),
+    cleanTab(r.toko_nama)
+  ].join('\t')).join('\n');
+
+  const tsv = `${header}\n${body}`;
+  await _rxCopyText(tsv, `Rekapan TSV (${rows.length} baris) disalin! Tempel langsung ke Excel / Sheets.`);
+  return tsv;
+}
+
+// ============================================================================
+// DOWNLOAD EXCEL MULTI-TABEL (getSetting('excel_config') & NAMA TOKO AKTIF)
+// ============================================================================
+function downloadExcel(options = {}) {
+  if (typeof window === 'undefined' || typeof window.XLSX === 'undefined') {
+    _rxToast('error', 'Library Excel (SheetJS / XLSX) belum termuat.');
+    return false;
+  }
+
+  const sourceTrx = _rxGetSourceTransactions(options.transactions || null);
+  const rekapanRows = getProcessedRekapanRows(sourceTrx, { noCache: true, ignoreLocalFilter: true });
+
+  if (!sourceTrx.length && !rekapanRows.length) {
+    _rxToast('warning', 'Tidak ada data transaksi pada periode ini untuk diekspor.');
+    return false;
+  }
+
+  const shop = _rxGetActiveShop();
+  const cfg = _rxGetExcelConfig(shop);
+  const periodLabel = _rxGetPeriodLabel();
+  const usedSheets = new Set();
+  const wb = window.XLSX.utils.book_new();
+
+  // ---- SHEET 1: TRANSAKSI + RINGKASAN METODE (MULTI-TABEL) ----
+  let totalMasuk = 0;
+  let totalKeluar = 0;
+  let totalDiskon = 0;
+  let totalSisa = 0;
+  const perMetode = new Map();
+  const perKategori = new Map();
+  const perJenisOrder = new Map();
+  const piutangRows = [];
+
+  const trxAOA = [
+    [cfg.judulLaporan],
+    [`Cabang: ${shop?.label_tampil || shop?.nama || 'Semua Cabang'}`, '', `Periode: ${periodLabel}`],
+    [`Diekspor: ${_rxFormatWaktu(new Date().toISOString()).full}`],
+    [],
+    ['No', 'Tanggal', 'Jam', 'ID Transaksi', 'Pelanggan / Subjek', 'Kategori', 'Metode', 'Keterangan', 'Masuk', 'Keluar', 'Diskon', 'Sisa / Piutang', 'Cabang']
+  ];
+
+  sourceTrx.forEach((trx, idx) => {
+    const w = _rxFormatWaktu(trx.waktu);
+    const detail = _rxParseDetail(trx);
+    const masuk = Number(trx.masuk || 0);
+    const keluar = Number(trx.keluar || 0);
+    const diskon = Number(trx.diskon ?? detail?.diskon ?? 0);
+    const sisa = Number(detail?.sisa ?? 0);
+    const metodeLabel = _rxGetMethodLabel(trx.metode, false);
+    const katLabel = String(trx.kategori || trx.tipe || 'LAINNYA').trim().toUpperCase();
+    const jenisOrder = String(detail?.jenis_orderan || '').trim().toUpperCase();
+    const pelanggan = _rxGetPelangganName(trx);
+    const shopTrx = _rxResolveShopForTrx(trx);
+    const cabang = String(trx.toko_nama ?? detail?.toko_nama ?? shopTrx?.label_tampil ?? '').trim();
+
+    totalMasuk += masuk;
+    totalKeluar += keluar;
+    totalDiskon += diskon;
+    totalSisa += sisa;
+
+    const mAgg = perMetode.get(metodeLabel) || { masuk: 0, keluar: 0, count: 0 };
+    mAgg.masuk += masuk;
+    mAgg.keluar += keluar;
+    mAgg.count += 1;
+    perMetode.set(metodeLabel, mAgg);
+
+    const kAgg = perKategori.get(katLabel) || { masuk: 0, keluar: 0, count: 0 };
+    kAgg.masuk += masuk;
+    kAgg.keluar += keluar;
+    kAgg.count += 1;
+    perKategori.set(katLabel, kAgg);
+
+    if (_rxIsSalesRow(trx)) {
+      const joKey = jenisOrder || 'LAIN-LAIN';
+      const jAgg = perJenisOrder.get(joKey) || { count: 0, omset: 0 };
+      jAgg.count += 1;
+      jAgg.omset += masuk;
+      perJenisOrder.set(joKey, jAgg);
+    }
+
+    if (sisa > 0) {
+      piutangRows.push([
+        piutangRows.length + 1,
+        w.tgl,
+        String(trx.id || ''),
+        pelanggan,
+        Number(detail?.total ?? (masuk + sisa)),
+        masuk,
+        sisa,
+        metodeLabel,
+        String(trx.keterangan || '')
+      ]);
+    }
+
+    trxAOA.push([
+      idx + 1,
+      w.tgl,
+      w.jam,
+      String(trx.id || ''),
+      pelanggan,
+      katLabel,
+      metodeLabel,
+      String(trx.keterangan || ''),
+      masuk,
+      keluar,
+      diskon,
+      sisa,
+      cabang
+    ]);
+  });
+
+  trxAOA.push(['', '', '', '', '', '', '', 'TOTAL', totalMasuk, totalKeluar, totalDiskon, totalSisa, '']);
+  trxAOA.push(['', '', '', '', '', '', '', 'SELISIH (MASUK - KELUAR)', totalMasuk - totalKeluar, '', '', '', '']);
+  trxAOA.push([]);
+  trxAOA.push(['RINGKASAN ARUS DANA PER METODE PEMBAYARAN']);
+  trxAOA.push(['Metode Pembayaran', 'Jumlah Trx', 'Total Masuk', 'Total Keluar', 'Netto']);
+  perMetode.forEach((agg, mName) => {
+    trxAOA.push([mName, agg.count, agg.masuk, agg.keluar, agg.masuk - agg.keluar]);
+  });
+
+  const wsTrx = window.XLSX.utils.aoa_to_sheet(trxAOA);
+  wsTrx['!cols'] = [
+    { wch: 5 }, { wch: 12 }, { wch: 7 }, { wch: 20 }, { wch: 24 },
+    { wch: 18 }, { wch: 18 }, { wch: 38 }, { wch: 14 }, { wch: 14 },
+    { wch: 12 }, { wch: 14 }, { wch: 18 }
+  ];
+  window.XLSX.utils.book_append_sheet(wb, wsTrx, _rxSafeSheetName(cfg.sheetTransaksi, usedSheets));
+
+  // ---- SHEET 2: REKAPAN BARANG ----
+  let rkQty = 0;
+  let rkOmset = 0;
+  const rkAOA = [
+    [`${cfg.sheetRekapan.toUpperCase()} - ${shop?.label_tampil || 'SEMUA CABANG'}`],
+    [`Periode: ${periodLabel}`],
+    [],
+    ['No', 'Tanggal', 'ID Transaksi', 'Pelanggan', 'Status', 'Kategori / Jenis', 'Nama Barang', 'Qty', 'Harga Satuan', 'Subtotal', 'Metode', 'Cabang']
+  ];
+  rekapanRows.forEach((r, idx) => {
+    rkQty += Number(r.qty || 0);
+    rkOmset += Number(r.subtotal || 0);
+    rkAOA.push([
+      idx + 1,
+      r.tgl_label,
+      r.trx_id,
+      r.pelanggan,
+      r.is_toko ? 'TOKO' : 'UMUM',
+      r.kategori,
+      r.nama_barang,
+      Number(r.qty || 0),
+      Number(r.harga || 0),
+      Number(r.subtotal || 0),
+      r.metode_label,
+      r.toko_nama
+    ]);
+  });
+  rkAOA.push(['', '', '', '', '', '', 'TOTAL', rkQty, '', rkOmset, '', '']);
+
+  const wsRk = window.XLSX.utils.aoa_to_sheet(rkAOA);
+  wsRk['!cols'] = [
+    { wch: 5 }, { wch: 12 }, { wch: 20 }, { wch: 24 }, { wch: 8 },
+    { wch: 16 }, { wch: 34 }, { wch: 8 }, { wch: 14 }, { wch: 15 },
+    { wch: 16 }, { wch: 18 }
+  ];
+  window.XLSX.utils.book_append_sheet(wb, wsRk, _rxSafeSheetName(cfg.sheetRekapan, usedSheets));
+
+  // ---- SHEET 3: RINGKASAN KATEGORI, JENIS ORDERAN & BONUS ----
+  const sumAOA = [
+    [`${cfg.sheetRingkasan.toUpperCase()} - ${shop?.label_tampil || 'SEMUA CABANG'}`],
+    [`Periode: ${periodLabel}`],
+    [],
+    ['RINGKASAN PER KATEGORI'],
+    ['Kategori', 'Jumlah Trx', 'Total Masuk', 'Total Keluar', 'Netto']
+  ];
+  perKategori.forEach((agg, kName) => {
+    sumAOA.push([kName, agg.count, agg.masuk, agg.keluar, agg.masuk - agg.keluar]);
+  });
+
+  if (perJenisOrder.size > 0) {
+    sumAOA.push([]);
+    const bonusHeader = cfg.showBonus ? ['Jenis Orderan', 'Jumlah Order', 'Total Omset', 'Tarif Bonus', cfg.bonusLabel] : ['Jenis Orderan', 'Jumlah Order', 'Total Omset'];
+    sumAOA.push(['REKAPAN JENIS ORDERAN' + (cfg.showBonus ? ` & ${cfg.bonusLabel.toUpperCase()}` : '')]);
+    sumAOA.push(bonusHeader);
+
+    let totalOrderCount = 0;
+    let totalBonusNom = 0;
+    perJenisOrder.forEach((agg, joKey) => {
+      totalOrderCount += agg.count;
+      if (cfg.showBonus) {
+        const ruleRate = cfg.bonusRules[joKey] ?? cfg.bonusRules[joKey.toLowerCase()] ?? cfg.bonusPerOrder ?? 0;
+        const rateNum = Number(ruleRate) || 0;
+        const bonusVal = agg.count * rateNum;
+        totalBonusNom += bonusVal;
+        sumAOA.push([joKey, agg.count, agg.omset, rateNum, bonusVal]);
+      } else {
+        sumAOA.push([joKey, agg.count, agg.omset]);
+      }
+    });
+
+    if (cfg.showBonus) {
+      sumAOA.push(['TOTAL', totalOrderCount, '', '', totalBonusNom]);
+    } else {
+      sumAOA.push(['TOTAL', totalOrderCount, '']);
+    }
+  }
+
+  const wsSum = window.XLSX.utils.aoa_to_sheet(sumAOA);
+  wsSum['!cols'] = [{ wch: 26 }, { wch: 14 }, { wch: 16 }, { wch: 16 }, { wch: 16 }];
+  window.XLSX.utils.book_append_sheet(wb, wsSum, _rxSafeSheetName(cfg.sheetRingkasan, usedSheets));
+
+  // ---- SHEET 4: PIUTANG (OPSIONAL JIKA ADA SISA) ----
+  if (cfg.includePiutangSheet && piutangRows.length > 0) {
+    const piutangAOA = [
+      ['DAFTAR TRANSAKSI BELUM LUNAS / PIUTANG'],
+      [`Periode: ${periodLabel}`],
+      [],
+      ['No', 'Tanggal', 'ID Transaksi', 'Pelanggan', 'Total Tagihan', 'Sudah Dibayar', 'Sisa Piutang', 'Metode', 'Keterangan'],
+      ...piutangRows,
+      ['', '', '', 'TOTAL SISA PIUTANG', '', '', totalSisa, '', '']
+    ];
+    const wsPiutang = window.XLSX.utils.aoa_to_sheet(piutangAOA);
+    wsPiutang['!cols'] = [
+      { wch: 5 }, { wch: 12 }, { wch: 20 }, { wch: 24 },
+      { wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 16 }, { wch: 34 }
+    ];
+    window.XLSX.utils.book_append_sheet(wb, wsPiutang, _rxSafeSheetName(cfg.sheetPiutang, usedSheets));
+  }
+
+  const stamp = new Date().toISOString().slice(0, 10);
+  const fileName = `${_rxSafeFilePart(cfg.filePrefix, 'Laporan')}_${_rxSafeFilePart(periodLabel, stamp)}_${stamp}.xlsx`;
+
+  try {
+    window.XLSX.writeFile(wb, fileName);
+    _rxToast('success', `File Excel "${fileName}" berhasil diunduh.`);
+    return fileName;
+  } catch (err) {
+    console.error('[rekapan-export] downloadExcel error:', err);
+    _rxToast('error', `Gagal membuat Excel: ${err.message}`);
+    return false;
+  }
+}
+
+// ============================================================================
+// GENERATE NOTA HTML & SHARE NOTA JPG (DINAMIS DARI TOKO & app_settings.nota_config)
+// ============================================================================
+function _rxPreloadImageCors(url, timeoutMs = 2500) {
+  return new Promise((resolve) => {
+    if (!url) return resolve(false);
+    const img = new Image();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    img.crossOrigin = 'anonymous';
+    img.onload = () => finish(true);
+    img.onerror = () => finish(false);
+    img.src = url;
+  });
+}
+
+function generateNotaHTML(trx, options = {}) {
+  const shop = _rxResolveShopForTrx(trx);
+  const cfg = _rxGetNotaConfig(shop);
+  if (options.header) cfg.header = options.header;
+  if (options.alamat) cfg.alamat = options.alamat;
+  if (options.telepon) cfg.telepon = options.telepon;
+  if (options.footer) cfg.footer = options.footer;
+  if (options.logoUrl !== undefined) cfg.logoUrl = options.logoUrl;
+
+  const w = _rxFormatWaktu(trx?.waktu || new Date().toISOString());
+  const pelanggan = _rxGetPelangganName(trx);
+  const { items, detail } = _rxExtractItems(trx);
+  const diskon = Math.max(0, Number(trx?.diskon ?? detail?.diskon ?? 0));
+  const dibayar = Math.max(0, Number(trx?.masuk ?? detail?.dp ?? 0));
+  const subtotalItems = items.reduce((s, it) => {
+    const q = Math.max(0, Number(it.qty ?? it.jumlah ?? 1));
+    const h = Math.max(0, Number(it.harga ?? it.harga_satuan ?? 0));
+    return s + Number(it.subtotal ?? (q * h));
+  }, 0);
+  const subtotal = subtotalItems > 0 ? subtotalItems : Math.max(0, Number(detail?.subtotal ?? (dibayar + diskon + Number(detail?.sisa ?? 0))));
+  const total = Math.max(0, Number(detail?.total ?? (subtotal - diskon)));
+  const sisa = Math.max(0, Number(detail?.sisa ?? (total - dibayar)));
+  const isLunas = sisa <= 0;
+  const metodeLabel = _rxGetMethodLabel(trx?.metode, false);
+  const useLogo = Boolean(options.allowLogo !== false && cfg.tampilkanLogo && cfg.logoUrl);
+
+  const logoBlock = useLogo
+    ? `<img src="${_rxAttr(cfg.logoUrl)}" crossorigin="anonymous" alt="${_rxAttr(cfg.header)}" style="max-height:56px;max-width:160px;object-fit:contain;margin:0 auto 8px;display:block;">`
+    : (cfg.inisial
+        ? `<div style="width:46px;height:46px;border-radius:14px;background:${cfg.accentHex};color:#ffffff;font-weight:900;font-size:20px;display:flex;align-items:center;justify-content:center;margin:0 auto 8px;">${_rxEsc(cfg.inisial)}</div>`
+        : '');
+
+  const contactLines = [];
+  if (cfg.tampilkanAlamat && cfg.alamat) contactLines.push(`<div>${_rxEsc(cfg.alamat)}</div>`);
+  if (cfg.tampilkanTelepon && cfg.telepon) contactLines.push(`<div>Telp / WA: ${_rxEsc(cfg.telepon)}</div>`);
+  if (cfg.tampilkanWebsite && cfg.website) contactLines.push(`<div>${_rxEsc(cfg.website)}</div>`);
+  if (cfg.jamOperasional) contactLines.push(`<div>${_rxEsc(cfg.jamOperasional)}</div>`);
+
+  const itemsHtml = items.length > 0
+    ? items.map((it) => {
+        const nama = String(it.nama_barang ?? it.nama ?? '-').trim().toUpperCase();
+        const qty = Math.max(0, Number(it.qty ?? it.jumlah ?? 1));
+        const harga = Math.max(0, Number(it.harga ?? it.harga_satuan ?? 0));
+        const sub = Number(it.subtotal ?? (qty * harga));
+        return [
+          '<tr>',
+          `  <td style="padding:7px 0;border-bottom:1px dashed #e2e8f0;vertical-align:top;">`,
+          `    <div style="font-size:12px;font-weight:700;color:#0f172a;line-height:1.3;">${_rxEsc(nama)}</div>`,
+          `    <div style="font-size:11px;color:#64748b;margin-top:2px;">${qty} x ${_rxEsc(_rxRp(harga))}</div>`,
+          '  </td>',
+          `  <td style="padding:7px 0 7px 12px;border-bottom:1px dashed #e2e8f0;vertical-align:top;text-align:right;font-family:monospace;font-size:12px;font-weight:800;color:#0f172a;white-space:nowrap;">${_rxEsc(_rxRp(sub))}</td>`,
+          '</tr>'
+        ].join('\n');
+      }).join('\n')
+    : [
+        '<tr>',
+        `  <td style="padding:7px 0;border-bottom:1px dashed #e2e8f0;font-size:12px;font-weight:700;color:#0f172a;">${_rxEsc(String(trx?.keterangan || trx?.kategori || 'TRANSAKSI').toUpperCase())}</td>`,
+        `  <td style="padding:7px 0 7px 12px;border-bottom:1px dashed #e2e8f0;text-align:right;font-family:monospace;font-size:12px;font-weight:800;color:#0f172a;white-space:nowrap;">${_rxEsc(_rxRp(subtotal))}</td>`,
+        '</tr>'
+      ].join('\n');
+
+  const statusBadge = cfg.tampilkanStatus
+    ? `<div style="display:inline-block;padding:4px 12px;border-radius:999px;font-size:10px;font-weight:900;letter-spacing:0.06em;border:1.5px solid ${isLunas ? '#059669' : '#d97706'};color:${isLunas ? '#047857' : '#b45309'};background:${isLunas ? '#ecfdf5' : '#fffbeb'};">${_rxEsc(isLunas ? cfg.labelLunas : cfg.labelBelumLunas)}</div>`
+    : '';
+
+  return [
+    `<div style="width:${cfg.widthPx}px;background:#ffffff;color:#0f172a;font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:24px;box-sizing:border-box;border-top:6px solid ${cfg.accentHex};">`,
+    '  <div style="text-align:center;padding-bottom:14px;border-bottom:2px solid #0f172a;">',
+    `    ${logoBlock}`,
+    `    <div style="font-size:20px;font-weight:900;letter-spacing:-0.02em;color:#0f172a;text-transform:uppercase;">${_rxEsc(cfg.header)}</div>`,
+    cfg.subjudul ? `    <div style="font-size:11px;font-weight:600;color:#475569;margin-top:2px;">${_rxEsc(cfg.subjudul)}</div>` : '',
+    contactLines.length ? `    <div style="font-size:10.5px;color:#64748b;margin-top:6px;line-height:1.45;">${contactLines.join('')}</div>` : '',
+    '  </div>',
+    '',
+    '  <div style="padding:12px 0;border-bottom:1px solid #cbd5e1;font-size:11.5px;line-height:1.55;">',
+    cfg.tampilkanId ? `    <div style="display:flex;justify-content:space-between;gap:12px;"><span style="color:#64748b;">No. Nota</span><span style="font-family:monospace;font-weight:700;color:#0f172a;">${_rxEsc(String(trx?.id || '-'))}</span></div>` : '',
+    `    <div style="display:flex;justify-content:space-between;gap:12px;"><span style="color:#64748b;">Tanggal</span><span style="font-weight:700;">${_rxEsc(w.full)}</span></div>`,
+    `    <div style="display:flex;justify-content:space-between;gap:12px;"><span style="color:#64748b;">Pelanggan</span><span style="font-weight:800;text-transform:uppercase;">${_rxEsc(pelanggan)}</span></div>`,
+    cfg.tampilkanMetode ? `    <div style="display:flex;justify-content:space-between;gap:12px;"><span style="color:#64748b;">Pembayaran</span><span style="font-weight:700;">${_rxEsc(metodeLabel)}</span></div>` : '',
+    '  </div>',
+    '',
+    '  <table style="width:100%;border-collapse:collapse;margin-top:6px;">',
+    '    <tbody>',
+    itemsHtml,
+    '    </tbody>',
+    '  </table>',
+    '',
+    '  <div style="padding:12px 0;font-size:12px;line-height:1.6;">',
+    `    <div style="display:flex;justify-content:space-between;"><span style="color:#475569;">Subtotal</span><span style="font-family:monospace;font-weight:700;">${_rxEsc(_rxRp(subtotal))}</span></div>`,
+    diskon > 0 ? `    <div style="display:flex;justify-content:space-between;color:#be123c;"><span>Diskon</span><span style="font-family:monospace;font-weight:700;">- ${_rxEsc(_rxRp(diskon))}</span></div>` : '',
+    `    <div style="display:flex;justify-content:space-between;align-items:baseline;margin-top:6px;padding-top:8px;border-top:2px solid #0f172a;"><span style="font-size:13px;font-weight:900;text-transform:uppercase;">Total</span><span style="font-family:monospace;font-size:18px;font-weight:900;color:${cfg.accentHex};">${_rxEsc(_rxRp(total))}</span></div>`,
+    `    <div style="display:flex;justify-content:space-between;margin-top:4px;"><span style="color:#475569;">Dibayar</span><span style="font-family:monospace;font-weight:700;">${_rxEsc(_rxRp(dibayar))}</span></div>`,
+    sisa > 0 ? `    <div style="display:flex;justify-content:space-between;color:#b45309;font-weight:800;"><span>Sisa Tagihan</span><span style="font-family:monospace;">${_rxEsc(_rxRp(sisa))}</span></div>` : '',
+    '  </div>',
+    '',
+    statusBadge ? `  <div style="text-align:center;margin:6px 0 12px;">${statusBadge}</div>` : '',
+    '',
+    '  <div style="padding-top:12px;border-top:1px dashed #cbd5e1;text-align:center;font-size:10.5px;color:#64748b;line-height:1.5;white-space:pre-line;">',
+    _rxEsc(cfg.footer),
+    '  </div>',
+    '</div>'
+  ].join('\n');
+}
+
+async function _rxResolveTransaction(trxOrId) {
+  if (trxOrId && typeof trxOrId === 'object') return trxOrId;
+  const id = String(trxOrId || '').trim();
+  if (!id) return null;
+
+  const pool = _rxGetSourceTransactions(window.allTransactions);
+  const found = pool.find((r) => String(r.id) === id);
+  if (found) return found;
+
+  if (supabaseClient) {
+    const { data, error } = await supabaseClient
+      .from('transaksi')
+      .select('*')
+      .eq('id', id)
+      .single();
+    if (!error && data) return data;
+  }
+  return null;
+}
+
+async function shareNotaJPG(trxOrId, options = {}) {
+  if (typeof window === 'undefined' || typeof window.html2canvas === 'undefined') {
+    _rxToast('error', 'Library html2canvas belum termuat.');
+    return false;
+  }
+
+  if (typeof showLoading === 'function') showLoading('Menyiapkan nota JPG...');
+  let holder = null;
+
+  try {
+    const trx = await _rxResolveTransaction(trxOrId);
+    if (!trx) {
+      _rxToast('error', 'Data transaksi untuk nota tidak ditemukan.');
+      return false;
+    }
+
+    const shop = _rxResolveShopForTrx(trx);
+    const cfg = _rxGetNotaConfig(shop);
+
+    // Preload logo dengan CORS agar canvas tidak tainted saat diekspor ke JPEG
+    let allowLogo = Boolean(cfg.tampilkanLogo && cfg.logoUrl);
+    if (allowLogo) {
+      allowLogo = await _rxPreloadImageCors(cfg.logoUrl, 2500);
+    }
+
+    holder = document.createElement('div');
+    holder.style.position = 'fixed';
+    holder.style.left = '-9999px';
+    holder.style.top = '0';
+    holder.style.zIndex = '-1';
+    holder.style.background = '#ffffff';
+    holder.innerHTML = generateNotaHTML(trx, { ...options, allowLogo });
+    document.body.appendChild(holder);
+
+    // Beri sedikit jeda agar layout & font selesai dihitung browser
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const canvas = await window.html2canvas(holder.firstElementChild || holder, {
+      scale: cfg.scale,
+      backgroundColor: '#ffffff',
+      useCORS: true,
+      allowTaint: false,
+      logging: false
+    });
+
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', cfg.quality));
+    if (!blob) {
+      throw new Error('Gagal mengonversi gambar nota ke JPG.');
+    }
+
+    const fileName = `Nota_${_rxSafeFilePart(cfg.header, 'Toko')}_${_rxSafeFilePart(trx.id || Date.now(), 'TRX')}.jpg`;
+    const file = new File([blob], fileName, { type: 'image/jpeg' });
+    const forceDownload = options.mode === 'download';
+
+    if (!forceDownload && navigator.canShare && navigator.canShare({ files: [file] })) {
+      if (typeof hideLoading === 'function') hideLoading();
+      try {
+        await navigator.share({
+          title: `Nota ${cfg.header}`,
+          text: `Nota transaksi ${_rxGetPelangganName(trx)} (${trx.id || ''})`,
+          files: [file]
+        });
+        return true;
+      } catch (shareErr) {
+        if (shareErr && shareErr.name === 'AbortError') return false;
+        // Jika share dibatalkan/gagal sistem, lanjutkan ke download otomatis
+      }
+    }
+
+    const blobUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+
+    _rxToast('success', `Nota JPG "${fileName}" berhasil diunduh.`);
+    return true;
+  } catch (err) {
+    console.error('[rekapan-export] shareNotaJPG error:', err);
+    _rxToast('error', `Gagal membuat nota JPG: ${err.message}`, 3500);
+    return false;
+  } finally {
+    if (holder && holder.parentNode) holder.remove();
+    if (typeof hideLoading === 'function') hideLoading();
+  }
+}
+
+// Ekspos ke global scope agar mudah dipanggil dari riwayat.js & tombol inline
+window.renderRekapanPenjualan = renderRekapanPenjualan;
+window.getProcessedRekapanRows = getProcessedRekapanRows;
+window.syncCheckboxes = syncCheckboxes;
+window.markPriceEdited = markPriceEdited;
+window.prosesUpdateTerpilihLangsung = prosesUpdateTerpilihLangsung;
+window.kirimRekapanKeSpreadsheet = kirimRekapanKeSpreadsheet;
+window.salinRekapanKeClipboard = salinRekapanKeClipboard;
+window.downloadExcel = downloadExcel;
+window.generateNotaHTML = generateNotaHTML;
+window.shareNotaJPG = shareNotaJPG;
