@@ -561,13 +561,32 @@ async function fetchTransactions(options = {}) {
   }
 
   _ensureDefaultPeriodInitialized();
+
+  // Pengaman keras: maks 200 baris per tarikan RPC, maks 5000 baris total per muatan
+  const RPC_BATCH_SIZE = 200;
+  const MAX_TOTAL_ROWS = 5000;
   const limitRaw = (typeof getSetting === 'function') ? getSetting('ui_config.chunk_fetch_limit', 1000) : 1000;
-  const chunkSize = Math.max(100, Math.min(1000, Number(limitRaw) || 1000));
+  const fallbackChunkSize = Math.max(100, Math.min(1000, Number(limitRaw) || 1000));
 
   const useAllRange = (_riwayatState.period === 'semua');
   const isoRange = useAllRange
     ? { startIso: null, endIso: null }
     : _buildIsoRangeFromDateKeys(_riwayatState.dateStart, _riwayatState.dateEnd);
+
+  // Siapkan parameter filter server-side untuk RPC get_riwayat_transaksi
+  const isAdmin = (typeof _isRiwayatAdmin === 'function') ? _isRiwayatAdmin() : false;
+  const shopObj = (typeof _getRiwayatShopObj === 'function') ? _getRiwayatShopObj() : null;
+  const pToko = (!isAdmin && shopObj && shopObj.kode) ? String(shopObj.kode).trim().toLowerCase() : null;
+
+  const selCats = Array.isArray(_riwayatState.categories) ? _riwayatState.categories.filter(Boolean) : [];
+  const pKategori = (selCats.length === 1) ? String(selCats[0]).trim() : null;
+
+  const selMethods = Array.isArray(_riwayatState.methods) ? _riwayatState.methods.filter(Boolean) : [];
+  const pMetode = (selMethods.length === 1) ? String(selMethods[0]).trim() : null;
+
+  const pSearch = String(_riwayatState.search || '').trim() || null;
+  const pShowDeleted = Boolean(_riwayatState.showDeleted);
+  const pOnlyRevisi = Boolean(_riwayatState.onlyRevisi);
 
   if (options.showLoading && typeof showLoading === 'function') {
     showLoading('Memuat riwayat transaksi...');
@@ -575,36 +594,111 @@ async function fetchTransactions(options = {}) {
   _riwayatState.isFetching = true;
 
   let collected = [];
-  let from = 0;
+  let truncatedByGuard = false;
+  let usedRpc = false;
 
   try {
-    while (true) {
-      let query = supabaseClient
-        .from('transaksi')
-        .select('*')
-        .order('waktu', { ascending: false })
-        .range(from, from + chunkSize - 1);
+    // 1. Jalur utama: RPC get_riwayat_transaksi (filter di Supabase + JOIN piutang + paginasi aman)
+    let offset = 0;
+    let rpcMissing = false;
 
-      if (isoRange.startIso) query = query.gte('waktu', isoRange.startIso);
-      if (isoRange.endIso) query = query.lte('waktu', isoRange.endIso);
+    while (collected.length < MAX_TOTAL_ROWS) {
+      const remaining = MAX_TOTAL_ROWS - collected.length;
+      const batchLimit = Math.min(RPC_BATCH_SIZE, remaining);
 
-      const { data, error } = await query;
-      if (error) {
-        console.error('[riwayat] Gagal fetch transaksi:', error);
+      const { data: rpcRes, error: rpcErr } = await supabaseClient.rpc('get_riwayat_transaksi', {
+        p_start:        isoRange.startIso,
+        p_end:          isoRange.endIso,
+        p_kategori:     pKategori,
+        p_metode:       pMetode,
+        p_search:       pSearch,
+        p_toko_kode:    pToko,
+        p_show_deleted: pShowDeleted,
+        p_only_revisi:  pOnlyRevisi,
+        p_limit:        batchLimit,
+        p_offset:       offset
+      });
+
+      if (rpcErr) {
+        const msg = String(rpcErr.message || '');
+        const code = String(rpcErr.code || '').toUpperCase();
+        if (code === 'PGRST202' || /could not find the function.*get_riwayat_transaksi/i.test(msg)) {
+          rpcMissing = true;
+          break;
+        }
+        console.error('[riwayat] Gagal RPC get_riwayat_transaksi:', rpcErr);
         if (!options.silent && typeof toast === 'function') {
-          toast('error', `Gagal memuat riwayat: ${error.message}`);
+          toast('error', `Gagal memuat riwayat: ${rpcErr.message}`);
         }
         break;
       }
 
-      if (!Array.isArray(data) || data.length === 0) break;
-      collected = collected.concat(data);
-      if (data.length < chunkSize) break;
-      from += chunkSize;
+      usedRpc = true;
+      const rows = Array.isArray(rpcRes?.rows) ? rpcRes.rows : [];
+      if (rows.length === 0) break;
+
+      collected = collected.concat(rows);
+      offset += rows.length;
+
+      const hasMore = Boolean(rpcRes?.has_more);
+      if (!hasMore) break;
+      if (collected.length >= MAX_TOTAL_ROWS) {
+        truncatedByGuard = true;
+        break;
+      }
+    }
+
+    // 2. Jalur cadangan jika RPC belum dipasang di Supabase (tetap pakai batas aman MAX_TOTAL_ROWS)
+    if (rpcMissing && !usedRpc) {
+      let from = 0;
+      collected = [];
+      while (collected.length < MAX_TOTAL_ROWS) {
+        const remaining = MAX_TOTAL_ROWS - collected.length;
+        const size = Math.min(fallbackChunkSize, remaining);
+        let query = supabaseClient
+          .from('transaksi')
+          .select('*')
+          .order('waktu', { ascending: false })
+          .range(from, from + size - 1);
+
+        if (isoRange.startIso) query = query.gte('waktu', isoRange.startIso);
+        if (isoRange.endIso) query = query.lte('waktu', isoRange.endIso);
+
+        const { data, error } = await query;
+        if (error) {
+          console.error('[riwayat] Gagal fetch transaksi (fallback):', error);
+          if (!options.silent && typeof toast === 'function') {
+            toast('error', `Gagal memuat riwayat: ${error.message}`);
+          }
+          break;
+        }
+        if (!Array.isArray(data) || data.length === 0) break;
+        collected = collected.concat(data);
+        if (data.length < size) break;
+        from += size;
+        if (collected.length >= MAX_TOTAL_ROWS) {
+          truncatedByGuard = true;
+          break;
+        }
+      }
+    }
+
+    // Sinkronkan data _piutang dari RPC ke cache agar detail modal & badge langsung akurat
+    if (typeof _rw2GetPiutangCache === 'function') {
+      const pCache = _rw2GetPiutangCache();
+      for (const r of collected) {
+        if (r && r.id && Object.prototype.hasOwnProperty.call(r, '_piutang')) {
+          pCache.set(String(r.id), r._piutang || null);
+        }
+      }
+    }
+
+    if (truncatedByGuard && !options.silent && typeof toast === 'function') {
+      toast('warning', `Dibatasi maks ${MAX_TOTAL_ROWS.toLocaleString('id-ID')} transaksi. Persempit rentang tanggal agar lebih akurat.`);
     }
 
     _riwayatState.allRows = collected;
-    _riwayatState.cacheCoversAll = useAllRange;
+    _riwayatState.cacheCoversAll = useAllRange && !pKategori && !pMetode && !pSearch && !pOnlyRevisi && !truncatedByGuard;
     _riwayatState.cacheStartIso = isoRange.startIso;
     _riwayatState.cacheEndIso = isoRange.endIso;
     _riwayatState.lastFetchedAt = Date.now();
