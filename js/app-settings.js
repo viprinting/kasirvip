@@ -751,7 +751,7 @@ function getLogoUrl(shopNameOrObj = null) {
   const shop = getShopConfig(shopNameOrObj);
   if (shop && shop.logo_url) return shop.logo_url;
   const fallbackLogo = getSetting('branding.logo_default_url', '');
-  return fallbackLogo ? String(fallbackLogo).trim() : '';
+  return fallbackLogo ? String(fallbackLogo).trim() : 'icon-512x512.png';
 }
 
 function isAppConfigReady() {
