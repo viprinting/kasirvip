@@ -158,16 +158,35 @@ function getHargaBerlaku(productObj, pelangganObj = null) {
 // ============================================================================
 // FETCH DATA PELANGGAN DARI SUPABASE (CHUNKED, TANPA BATAS 1.000 BARIS)
 // ============================================================================
+let _pelangganFetchPromise = null;
+let _pelangganHasLoaded = false;
+
 async function fetchPelanggan(options = {}) {
   if (!supabaseClient) return dataPelangganGlobal || [];
-  const limit = Number((typeof getSetting === 'function' ? getSetting('ui_config.chunk_fetch_limit', 1000) : 1000) || 1000);
-  let allRows = [];
-  let from = 0;
 
-  try {
+  if (_pelangganFetchPromise) {
     if (options.showLoading && typeof showLoading === 'function') {
       showLoading('Memuat pelanggan...');
     }
+    try {
+      return await _pelangganFetchPromise;
+    } finally {
+      if (options.showLoading && typeof hideLoading === 'function') {
+        hideLoading();
+      }
+    }
+  }
+
+  const limit = Number((typeof getSetting === 'function' ? getSetting('ui_config.chunk_fetch_limit', 1000) : 1000) || 1000);
+
+  if (options.showLoading && typeof showLoading === 'function') {
+    showLoading('Memuat pelanggan...');
+  }
+
+  _pelangganFetchPromise = (async () => {
+    let allRows = [];
+    let from = 0;
+    let hadError = false;
 
     while (true) {
       const { data, error } = await supabaseClient
@@ -177,6 +196,7 @@ async function fetchPelanggan(options = {}) {
         .range(from, from + limit - 1);
 
       if (error) {
+        hadError = true;
         console.warn('[pelanggan] Gagal fetch:', error);
         if (!options.silent && typeof toast === 'function') {
           toast('error', `Gagal memuat pelanggan: ${error.message}`);
@@ -190,14 +210,25 @@ async function fetchPelanggan(options = {}) {
       from += limit;
     }
 
+    if (hadError && allRows.length === 0) {
+      return dataPelangganGlobal || [];
+    }
+
+    if (!hadError) {
+      _pelangganHasLoaded = true;
+    }
     return _syncPelangganAliases(allRows);
+  })();
+
+  try {
+    return await _pelangganFetchPromise;
   } finally {
+    _pelangganFetchPromise = null;
     if (options.showLoading && typeof hideLoading === 'function') {
       hideLoading();
     }
   }
 }
-
 const loadPelanggan = fetchPelanggan;
 
 // ============================================================================
@@ -380,9 +411,28 @@ async function pilihPelangganManual() {
 // ============================================================================
 // PENCARIAN PELANGGAN INLINE (AUTOCOMPLETE INPUT KASIR)
 // ============================================================================
-function filterPelangganInline(inputEl, dropdownId = 'dropdown-pelanggan-inline') {
+function filterPelangganInline(inputEl, dropdownId = 'dropdown-pelanggan-inline', _skipAutoFetch = false) {
   const dropdown = document.getElementById(dropdownId);
   if (!dropdown || !inputEl) return;
+
+  const hasData = Array.isArray(dataPelangganGlobal) && dataPelangganGlobal.length > 0;
+  if (!hasData && !_pelangganHasLoaded && !_skipAutoFetch && typeof supabaseClient !== 'undefined' && supabaseClient) {
+    dropdown.innerHTML = `<div class="p-3 text-xs text-slate-400 text-center">Memuat daftar pelanggan...</div>`;
+    dropdown.classList.remove('hidden');
+
+    if (!inputEl.dataset.pelangganWaiting) {
+      inputEl.dataset.pelangganWaiting = '1';
+      fetchPelanggan({ silent: true })
+        .catch(() => {})
+        .then(() => {
+          delete inputEl.dataset.pelangganWaiting;
+          if (document.activeElement === inputEl || !dropdown.classList.contains('hidden')) {
+            filterPelangganInline(inputEl, dropdownId, true);
+          }
+        });
+    }
+    return;
+  }
 
   const query = String(inputEl.value || '').trim().toLowerCase();
   const matches = (dataPelangganGlobal || [])
@@ -409,6 +459,35 @@ function filterPelangganInline(inputEl, dropdownId = 'dropdown-pelanggan-inline'
   dropdown.classList.remove('hidden');
 }
 
+if (typeof document !== 'undefined' && !window._kasirvipPelangganPreloadBound) {
+  window._kasirvipPelangganPreloadBound = true;
+
+  const _maybePreloadPelanggan = () => {
+    if (typeof supabaseClient === 'undefined' || !supabaseClient) return;
+    if ((Array.isArray(dataPelangganGlobal) && dataPelangganGlobal.length > 0) || _pelangganHasLoaded || _pelangganFetchPromise) return;
+    fetchPelanggan({ silent: true }).catch(() => {});
+  };
+
+  document.addEventListener('focusin', (e) => {
+    const target = e.target;
+    if (!target || target.tagName !== 'INPUT') return;
+    if (target.id === 'pelanggan' || String(target.getAttribute('oninput') || '').includes('filterPelangganInline')) {
+      _maybePreloadPelanggan();
+    }
+  });
+
+  const _preloadIfShopReady = () => {
+    const sel = document.getElementById('shop-selector');
+    if (sel && sel.style.display !== 'none') return;
+    _maybePreloadPelanggan();
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => setTimeout(_preloadIfShopReady, 150));
+  } else {
+    setTimeout(_preloadIfShopReady, 150);
+  }
+}
 function selectPelangganInline(nama, inputId = 'pelanggan', dropdownId = 'dropdown-pelanggan-inline') {
   const found = getPelangganByName(nama) || { id: null, nama: String(nama || '').trim().toUpperCase(), is_toko: false, kode_toko: null };
   activePelangganObj = found;
