@@ -633,7 +633,7 @@ function getShopConfig(nameOrCode = null) {
   let lookup = '';
   if (nameOrCode && typeof nameOrCode === 'object') {
     lookup = String(nameOrCode.kode || nameOrCode.nama || '').trim();
-  } else if (typeof nameOrCode === 'string') {
+  } else if (typeof nameOrCode === 'string' && nameOrCode.trim()) {
     lookup = nameOrCode.trim();
   } else {
     lookup = String(currentShop || (() => {
