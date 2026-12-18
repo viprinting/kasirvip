@@ -1,12 +1,15 @@
 // ============================================================================
 // js/realtime-app.js
-// Realtime Supabase (transaksi, piutang, utang, stok, pelanggan, toko,
-// metode_pembayaran, app_settings) dengan pemetaan saldo_field_key dinamis,
-// syncDataAfterDisconnect, checkPendingOrdersCount, updatePendingNotification,
-// handleNavLainnya, checkAppVersionOnWake, smart keyboard detector,
-// changeTab (logo/panduan/versi/creator dari appConfig + tab Pengaturan Admin),
-// showMenuAction, tooltips, dan bootstrap DOMContentLoaded.
+// - fetchBalances() -> RPC get_balances() + renderBalancesUI()
+// - changeTab() selaras dengan renderFormPenjualan / renderFormPembelian /
+//   renderFormOperasional / initRiwayatStructure / fetchTransactions & nav-active
+// - Supabase Realtime (transaksi, piutang, utang, stok, pelanggan, toko,
+//   metode_pembayaran, app_settings) dengan saldo_field_key dinamis
+// - checkPendingOrdersCount() tahan error 400 (fallback client-side bila filter
+//   kolom `sisa` tidak cocok dengan skema tabel piutang)
 // ============================================================================
+
+const _RT_RIWAYAT_AUTO_FETCH = true;
 
 const _rtState = {
   channel: null,
@@ -15,6 +18,9 @@ const _rtState = {
   pendingCount: 0,
   balanceTimer: null,
   configTimer: null,
+  balancePromise: null,
+  piutangFallbackMode: false,
+  currentTab: 'penjualan',
   isBooted: false
 };
 
@@ -25,12 +31,32 @@ function _rtIsAdmin() {
 }
 
 function _rtGetSetting(key, fallback = '') {
-  if (typeof getSetting === 'function') return getSetting(key, fallback);
+  if (typeof getSetting === 'function') {
+    const val = getSetting(key, undefined);
+    if (val !== undefined && val !== null && val !== '') return val;
+  }
   if (typeof appConfig !== 'undefined' && appConfig && appConfig.settings) {
     const v = appConfig.settings[key];
-    return (v !== undefined && v !== null) ? v : fallback;
+    if (v !== undefined && v !== null && v !== '') return v;
   }
   return fallback;
+}
+
+function _rtReadVersionLabel() {
+  const candidates = [
+    _rtGetSetting('app_version', ''),
+    _rtGetSetting('versi_aplikasi', ''),
+    _rtGetSetting('app.version', ''),
+    (typeof appConfig !== 'undefined' && appConfig) ? appConfig.version : '',
+    window.lastBalances ? window.lastBalances.version : ''
+  ];
+  for (const c of candidates) {
+    const s = String(c || '').trim();
+    if (s) return s;
+  }
+  const domVer = document.querySelector('[data-app-version], #app-version-text, #footer-version');
+  if (domVer && domVer.textContent.trim()) return domVer.textContent.trim();
+  return '1.0.0';
 }
 
 function _rtToast(type, msg, dur = 2600) {
@@ -40,7 +66,9 @@ function _rtToast(type, msg, dur = 2600) {
 
 function _rtEsc(v) {
   if (typeof escapeHtml === 'function') return escapeHtml(v);
-  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  return String(v ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function _rtAttr(v) {
@@ -62,12 +90,58 @@ function _rtGetSaldoFieldMap() {
   return map;
 }
 
+// ============================================================================
+// FETCH BALANCES (RPC get_balances -> renderBalancesUI)
+// ============================================================================
+async function fetchBalances(options = {}) {
+  if (!supabaseClient) return window.lastBalances || null;
+  if (_rtState.balancePromise && !options.force) return _rtState.balancePromise;
+
+  const silent = Boolean(options.silent);
+  if (!silent && !window.lastBalances && typeof window.showBalanceLoading === 'function') {
+    window.showBalanceLoading();
+  }
+
+  _rtState.balancePromise = (async () => {
+    try {
+      const { data, error } = await supabaseClient.rpc('get_balances');
+      if (error) throw error;
+
+      const payload = (data && typeof data === 'object' && !Array.isArray(data)) ? data : {};
+      window.lastBalances = payload;
+      window.currentBalances = payload;
+      window.balancesData = payload;
+
+      if (payload.version && !_rtState.lastVersion) {
+        _rtState.lastVersion = String(payload.version).trim();
+      }
+
+      if (typeof window.renderBalancesUI === 'function') {
+        window.renderBalancesUI(payload);
+      }
+      window.dispatchEvent(new CustomEvent('balancesUpdated', { detail: payload }));
+      return payload;
+    } catch (err) {
+      console.error('[realtime] fetchBalances gagal:', err);
+      if (typeof window.renderBalancesUI === 'function' && !window.lastBalances) {
+        window.renderBalancesUI({});
+      }
+      if (!silent) {
+        _rtToast('error', `Gagal memuat saldo: ${err.message || err}`, 3500);
+      }
+      return window.lastBalances || null;
+    } finally {
+      _rtState.balancePromise = null;
+    }
+  })();
+
+  return _rtState.balancePromise;
+}
+
 function _rtScheduleBalanceRefresh() {
   clearTimeout(_rtState.balanceTimer);
   _rtState.balanceTimer = setTimeout(() => {
-    if (typeof window.fetchBalances === 'function') {
-      window.fetchBalances({ silent: true, saldoFieldMap: _rtGetSaldoFieldMap() }).catch(() => {});
-    }
+    fetchBalances({ silent: true, saldoFieldMap: _rtGetSaldoFieldMap() }).catch(() => {});
   }, 350);
 }
 
@@ -79,6 +153,9 @@ function _rtScheduleConfigRefresh(tableName) {
         await window.loadAppSettings({ force: true });
       }
       _rtApplyBrandingFromConfig();
+      if (tableName === 'metode_pembayaran') {
+        _rtScheduleBalanceRefresh();
+      }
       window.dispatchEvent(new CustomEvent('appConfigUpdated', { detail: { table: tableName } }));
       if (tableName === 'app_settings') {
         checkAppVersionOnWake({ silent: true });
@@ -100,16 +177,15 @@ function setupSupabaseRealtime() {
     _rtState.channel = null;
   }
 
-  const saldoMap = _rtGetSaldoFieldMap();
-  window.saldoFieldKeyMap = saldoMap;
+  window.saldoFieldKeyMap = _rtGetSaldoFieldMap();
 
   const ch = supabaseClient.channel('kasir-modern-realtime');
 
   ch.on('postgres_changes', { event: '*', schema: 'public', table: 'transaksi' }, (payload) => {
     _rtScheduleBalanceRefresh();
     window.dispatchEvent(new CustomEvent('realtimeTransaksi', { detail: payload }));
-    if (document.getElementById('section-riwayat') && typeof window.fetchRiwayat === 'function') {
-      window.fetchRiwayat({ silent: true }).catch(() => {});
+    if (document.getElementById('section-riwayat') && typeof window.fetchTransactions === 'function') {
+      window.fetchTransactions({ silent: true }).catch(() => {});
     }
   });
 
@@ -142,7 +218,6 @@ function setupSupabaseRealtime() {
     }
   });
 
-  // Sinkronisasi konfigurasi otomatis antar perangkat
   ['toko', 'metode_pembayaran', 'app_settings'].forEach((cfgTable) => {
     ch.on('postgres_changes', { event: '*', schema: 'public', table: cfgTable }, () => {
       _rtScheduleConfigRefresh(cfgTable);
@@ -168,7 +243,7 @@ async function syncDataAfterDisconnect() {
       await window.loadAppSettings({ force: true });
     }
     _rtApplyBrandingFromConfig();
-    _rtScheduleBalanceRefresh();
+    await fetchBalances({ silent: true });
     await checkPendingOrdersCount();
     return true;
   } catch (err) {
@@ -178,7 +253,7 @@ async function syncDataAfterDisconnect() {
 }
 
 // ============================================================================
-// PENDING ORDERS BADGE & NOTIFICATION
+// PENDING ORDERS BADGE & NOTIFICATION (TAHAN PERBEDAAN NAMA KOLOM piutang)
 // ============================================================================
 async function checkPendingOrdersCount() {
   if (!supabaseClient) return _rtState.pendingCount;
@@ -195,14 +270,39 @@ async function checkPendingOrdersCount() {
         return count;
       }
     }
-    const { count, error } = await supabaseClient
+
+    if (!_rtState.piutangFallbackMode) {
+      const { count, error } = await supabaseClient
+        .from('piutang')
+        .select('*', { count: 'exact', head: true })
+        .gt('sisa', 0);
+      if (!error && typeof count === 'number') {
+        _rtState.pendingCount = count;
+        updatePendingNotification(count);
+        return count;
+      }
+      // Hentikan request HEAD yang gagal agar Console tidak penuh error 400
+      _rtState.piutangFallbackMode = true;
+    }
+
+    const { data, error: listErr } = await supabaseClient
       .from('piutang')
-      .select('*', { count: 'exact', head: true })
-      .gt('sisa', 0);
-    if (!error && typeof count === 'number') {
-      _rtState.pendingCount = count;
-      updatePendingNotification(count);
-      return count;
+      .select('*')
+      .limit(500);
+    if (!listErr && Array.isArray(data)) {
+      const unpaid = data.filter((r) => {
+        if (!r || typeof r !== 'object') return false;
+        const sisaVal = r.sisa ?? r.sisa_tagihan ?? r.Sisa;
+        if (sisaVal !== undefined && sisaVal !== null) {
+          const num = Number(String(sisaVal).replace(/[^0-9.-]/g, ''));
+          if (Number.isFinite(num)) return num > 0;
+        }
+        const st = String(r.status ?? r.Status ?? '').trim().toUpperCase();
+        return st !== '' && st !== 'LUNAS' && st !== 'SELESAI' && st !== 'BATAL' && st !== 'DIHAPUS';
+      }).length;
+      _rtState.pendingCount = unpaid;
+      updatePendingNotification(unpaid);
+      return unpaid;
     }
   } catch (err) {
     console.warn('[realtime] checkPendingOrdersCount error:', err);
@@ -222,13 +322,22 @@ function updatePendingNotification(count = 0) {
 // BRANDING & VERSION CHECK ON WAKE
 // ============================================================================
 function _rtApplyBrandingFromConfig() {
+  if (typeof window.applyAppBrandingToDOM === 'function') {
+    window.applyAppBrandingToDOM();
+  }
   const title = String(_rtGetSetting('app_title', '') || '').trim();
-  const logoUrl = String(_rtGetSetting('logo_url', '') || '').trim();
-  const version = String(_rtGetSetting('app_version', '') || '').trim();
+  const logoUrl = String(
+    (typeof window.getLogoUrl === 'function' ? window.getLogoUrl() : '') ||
+    _rtGetSetting('logo_url', '') ||
+    ''
+  ).trim();
+  const version = _rtReadVersionLabel();
   const creator = String(_rtGetSetting('creator_label', '') || '').trim();
 
   if (title) document.title = title;
-  if (version && !_rtState.lastVersion) _rtState.lastVersion = version;
+  if (version && version !== '1.0.0' && !_rtState.lastVersion) {
+    _rtState.lastVersion = version;
+  }
 
   document.querySelectorAll('[data-app-title]').forEach((el) => { if (title) el.textContent = title; });
   document.querySelectorAll('[data-app-version]').forEach((el) => { if (version) el.textContent = version; });
@@ -283,10 +392,10 @@ function _rtInitKeyboardDetector() {
     if (!enabled) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') {
       e.preventDefault();
-      if (typeof window.showAdminLoginModal === 'function') {
+      if (typeof window.loginAdmin === 'function') {
+        window.loginAdmin();
+      } else if (typeof window.showAdminLoginModal === 'function') {
         window.showAdminLoginModal();
-      } else if (typeof window.toggleAdminMode === 'function') {
-        window.toggleAdminMode();
       }
     }
     if (e.key === 'Escape') {
@@ -314,16 +423,64 @@ function initTooltips() {
 function _rtSetActiveNavButton(tabName) {
   document.querySelectorAll('[data-nav-tab]').forEach((btn) => {
     const isMatch = btn.getAttribute('data-nav-tab') === tabName;
-    btn.classList.toggle('active', isMatch);
+    btn.classList.toggle('nav-active', isMatch);
+    btn.classList.remove('active');
     btn.setAttribute('aria-current', isMatch ? 'page' : 'false');
   });
 }
 
 function changeTab(tabName) {
-  const tab = String(tabName || '').trim().toLowerCase();
+  const rawTab = String(tabName || '').trim().toLowerCase();
+  const aliasMap = { jual: 'penjualan', beli: 'pembelian', biaya: 'operasional', laporan: 'riwayat' };
+  const tab = aliasMap[rawTab] || rawTab || 'penjualan';
+
+  _rtState.currentTab = tab;
   _rtSetActiveNavButton(tab);
+
   const container = document.getElementById('menu-container');
   if (!container) return;
+
+  window.scrollTo({ top: 0, behavior: 'auto' });
+
+  if (tab === 'penjualan') {
+    if (typeof window.renderFormPenjualan === 'function') {
+      window.renderFormPenjualan();
+    } else {
+      container.innerHTML = '<div class="modern-card p-6 text-center text-xs text-rose-600">Modul renderFormPenjualan belum termuat.</div>';
+    }
+    return;
+  }
+
+  if (tab === 'pembelian') {
+    if (typeof window.renderFormPembelian === 'function') {
+      window.renderFormPembelian();
+    } else {
+      container.innerHTML = '<div class="modern-card p-6 text-center text-xs text-rose-600">Modul renderFormPembelian belum termuat.</div>';
+    }
+    return;
+  }
+
+  if (tab === 'operasional') {
+    if (typeof window.setOperasionalMode === 'function') {
+      window.setOperasionalMode('operasional');
+    }
+    if (typeof window.renderFormOperasional === 'function') {
+      window.renderFormOperasional();
+    } else {
+      container.innerHTML = '<div class="modern-card p-6 text-center text-xs text-rose-600">Modul renderFormOperasional belum termuat.</div>';
+    }
+    return;
+  }
+
+  if (tab === 'riwayat') {
+    if (typeof window.initRiwayatStructure === 'function') {
+      window.initRiwayatStructure();
+    }
+    if (!_RT_RIWAYAT_AUTO_FETCH && typeof window.fetchTransactions === 'function') {
+      window.fetchTransactions();
+    }
+    return;
+  }
 
   if (tab === 'utang' && typeof window.fetchUtangList === 'function') {
     window.fetchUtangList({ showLoading: true });
@@ -357,10 +514,6 @@ function changeTab(tabName) {
     window.showPengaturanAdmin();
     return;
   }
-  if (tab === 'riwayat' && typeof window.fetchRiwayat === 'function') {
-    window.fetchRiwayat();
-    return;
-  }
   if (tab === 'lainnya') {
     handleNavLainnya();
     return;
@@ -374,27 +527,28 @@ function changeTab(tabName) {
     }
     return;
   }
-  if (tab === 'penjualan' && typeof window.showPenjualanForm === 'function') {
-    window.showPenjualanForm();
-    return;
-  }
-  if (tab === 'pembelian' && typeof window.showPembelianForm === 'function') {
-    window.showPembelianForm();
-    return;
-  }
 
   _rtApplyBrandingFromConfig();
 }
 
 function handleNavLainnya() {
+  _rtState.currentTab = 'lainnya';
+  _rtSetActiveNavButton('lainnya');
+
   const container = document.getElementById('menu-container');
   if (!container) return;
 
-  const title = String(_rtGetSetting('app_title', 'Kasir Modern') || 'Kasir Modern');
-  const version = String(_rtGetSetting('app_version', '1.0.0') || '1.0.0');
+  window.scrollTo({ top: 0, behavior: 'auto' });
+
+  const title = String(_rtGetSetting('app_title', document.title || 'Kasir Modern') || 'Kasir Modern');
+  const version = _rtReadVersionLabel();
   const creator = String(_rtGetSetting('creator_label', '') || '');
-  const logoUrl = String(_rtGetSetting('logo_url', '') || '');
-  const panduanUrl = String(_rtGetSetting('panduan_pdf_url', '') || '');
+  const logoUrl = String(
+    (typeof window.getLogoUrl === 'function' ? window.getLogoUrl() : '') ||
+    _rtGetSetting('logo_url', '') ||
+    ''
+  ).trim();
+  const panduanUrl = String(_rtGetSetting('panduan_pdf_url', '') || '').trim();
 
   const tile = (label, desc, icon, color, action) => [
     `<button type="button" onclick="${action}" class="modern-card p-4 text-left hover:shadow-md transition-all flex items-start gap-3">`,
@@ -411,7 +565,7 @@ function handleNavLainnya() {
       : '    <div class="w-12 h-12 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shrink-0"><i data-lucide="layout-grid" class="w-6 h-6"></i></div>',
     '    <div class="min-w-0">',
     `      <h2 class="text-base font-black text-slate-800 truncate">${_rtEsc(title)}</h2>`,
-    `      <p class="text-xs text-slate-500">Versi ${_rtEsc(version)}${creator ? ' • ' + _rtEsc(creator) : ''}</p>`,
+    `      <p class="text-xs text-slate-500">${_rtEsc(version)}${creator ? ' • ' + _rtEsc(creator) : ''}</p>`,
     '    </div>',
     '  </div>',
     '  <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">',
@@ -436,11 +590,40 @@ function showMenuAction(action) {
 }
 
 // ============================================================================
-// BOOTSTRAP DOMContentLoaded (loadAppSettings() terlebih dahulu)
+// SINKRONISASI SAAT PILIH TOKO & BOOTSTRAP
 // ============================================================================
+function _rtAfterShopReady() {
+  const curShop = (typeof activeShopConfig !== 'undefined') ? activeShopConfig : null;
+  if (!curShop) return;
+  fetchBalances({ silent: false });
+  const menuEl = document.getElementById('menu-container');
+  if (menuEl && !menuEl.innerHTML.trim()) {
+    changeTab('penjualan');
+  }
+}
+
+function _rtWrapSelectShop() {
+  if (typeof window.selectShop !== 'function' || window.selectShop._rtWrapped) return;
+  const origSelectShop = window.selectShop;
+  const wrapped = function (...args) {
+    const res = origSelectShop.apply(this, args);
+    if (res && typeof res.then === 'function') {
+      return res.then((val) => { _rtAfterShopReady(); return val; });
+    }
+    _rtAfterShopReady();
+    return res;
+  };
+  wrapped._rtWrapped = true;
+  window.selectShop = wrapped;
+}
+
+_rtWrapSelectShop();
+
 async function _rtBootstrapApp() {
   if (_rtState.isBooted) return;
   _rtState.isBooted = true;
+
+  _rtWrapSelectShop();
 
   try {
     if (typeof window.loadAppSettings === 'function') {
@@ -455,6 +638,7 @@ async function _rtBootstrapApp() {
   initTooltips();
   setupSupabaseRealtime();
   checkPendingOrdersCount();
+  _rtAfterShopReady();
 
   window.addEventListener('online', () => {
     _rtToast('success', 'Koneksi kembali online. Menyinkronkan data...');
@@ -476,6 +660,7 @@ if (document.readyState === 'loading') {
   _rtBootstrapApp();
 }
 
+window.fetchBalances = fetchBalances;
 window.setupSupabaseRealtime = setupSupabaseRealtime;
 window.syncDataAfterDisconnect = syncDataAfterDisconnect;
 window.checkPendingOrdersCount = checkPendingOrdersCount;
