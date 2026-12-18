@@ -1,0 +1,951 @@
+// ============================================================================
+// js/resi-pending.js
+// Alur Pending Resi E-Commerce -> Scan Barcode / No. Pesanan -> Konfirmasi
+// Daftar Produk -> Muat ke Form Penjualan -> Kunci via confirm_resi_link.
+// Memakai helper global dari config.js, utils.js, pelanggan.js, produk-scanner.js.
+// ============================================================================
+
+window._activePendingResi = null;
+
+const _resiState = {
+  pendingCount: 0,
+  pendingRows: [],
+  currentLookup: null,
+  editableItems: [],
+  scanBusy: false,
+  rtChannel: null,
+  rtTimer: null,
+  modalsMounted: false,
+  listenersBound: false
+};
+
+// ============================================================================
+// HELPER UMUM & FORMAT
+// ============================================================================
+function _resiEsc(v) {
+  if (typeof escapeHtml === 'function') return escapeHtml(v);
+  return String(v ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function _resiAttr(v) {
+  if (typeof escapeAttr === 'function') return escapeAttr(v);
+  return _resiEsc(v).replace(/`/g, '&#96;');
+}
+
+function _resiRp(n) {
+  if (typeof formatRupiah === 'function') return formatRupiah(n);
+  return 'Rp ' + Math.round(Number(n || 0)).toLocaleString('id-ID');
+}
+
+function _resiUnmask(v) {
+  if (typeof unmask === 'function') return unmask(v);
+  const digits = String(v ?? '').replace(/[^\d]/g, '');
+  return digits ? Number(digits) : 0;
+}
+
+function _resiMask(v) {
+  if (typeof maskNominal === 'function') return maskNominal(v);
+  return Math.round(Number(v || 0)).toLocaleString('id-ID');
+}
+
+function _resiToast(type, msg, dur = 3000) {
+  if (typeof toast === 'function') toast(type, msg, dur);
+  else console.log('[resi-pending:' + type + ']', msg);
+}
+
+function _resiIcons(root) {
+  if (typeof refreshIcons === 'function') refreshIcons(root);
+}
+
+function _normalizeResiCode(raw) {
+  return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function _formatResiDateTime(iso) {
+  if (!iso) return '-';
+  try {
+    return new Date(iso).toLocaleString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch (_) {
+    return String(iso);
+  }
+}
+
+function _getPackedByLabel() {
+  if (typeof activeShopConfig !== 'undefined' && activeShopConfig) {
+    return String(activeShopConfig.label_tampil || activeShopConfig.nama || activeShopConfig.kode || 'KASIR').trim();
+  }
+  return String((typeof currentShop !== 'undefined' && currentShop) || 'KASIR').trim();
+}
+
+function _findPelangganForResi(resi) {
+  if (!resi) return null;
+  const list = Array.isArray(dataPelangganGlobal) ? dataPelangganGlobal : [];
+  if (resi.pelanggan_id !== null && resi.pelanggan_id !== undefined) {
+    const byId = list.find((p) => String(p.id) === String(resi.pelanggan_id));
+    if (byId) return byId;
+  }
+  if (resi.pelanggan_nama && typeof getPelangganByName === 'function') {
+    const byName = getPelangganByName(resi.pelanggan_nama);
+    if (byName) return byName;
+  }
+  if (resi.pelanggan_nama) {
+    return {
+      id: resi.pelanggan_id ?? null,
+      nama: String(resi.pelanggan_nama).trim().toUpperCase(),
+      is_toko: Boolean(resi.pelanggan_is_toko),
+      kode_toko: resi.pelanggan_kode_toko || null
+    };
+  }
+  return null;
+}
+
+// ============================================================================
+// PEMASANGAN MODAL OTOMATIS DI document.body
+// ============================================================================
+function _ensureResiModalsMounted() {
+  if (_resiState.modalsMounted || typeof document === 'undefined' || !document.body) return;
+
+  if (!document.getElementById('modal-resi-confirm')) {
+    const wrap = document.createElement('div');
+    wrap.id = 'modal-resi-confirm';
+    wrap.className = 'fixed inset-0 z-[1050] hidden flex items-center justify-center p-3 sm:p-4';
+    wrap.innerHTML = [
+      '<div class="absolute inset-0 bg-slate-900/70 backdrop-blur-sm" onclick="closeResiConfirmModal()"></div>',
+      '<div class="relative bg-white rounded-2xl w-full max-w-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden animate-in zoom-in-95 duration-200">',
+      '  <div class="p-4 border-b bg-slate-50 flex items-start justify-between gap-3 shrink-0">',
+      '    <div class="min-w-0">',
+      '      <h3 class="text-base font-black text-slate-800 flex items-center gap-2">',
+      '        <i data-lucide="package-check" class="w-5 h-5 text-blue-600 shrink-0"></i>',
+      '        <span class="truncate">Konfirmasi Produk Resi Pending</span>',
+      '      </h3>',
+      '      <p id="resi-confirm-subtitle" class="text-xs text-slate-500 mt-0.5 truncate">-</p>',
+      '    </div>',
+      '    <button type="button" onclick="closeResiConfirmModal()" class="w-8 h-8 rounded-full hover:bg-slate-200 flex items-center justify-center text-slate-500 shrink-0">',
+      '      <i data-lucide="x" class="w-5 h-5"></i>',
+      '    </button>',
+      '  </div>',
+      '  <div id="resi-confirm-meta" class="px-4 py-3 bg-blue-50/60 border-b border-blue-100 text-xs shrink-0"></div>',
+      '  <div id="resi-confirm-items" class="p-4 overflow-y-auto custom-scrollbar flex-1 space-y-3"></div>',
+      '  <div class="p-4 border-t bg-slate-50 shrink-0 space-y-3">',
+      '    <div class="flex flex-wrap items-center justify-between gap-2">',
+      '      <span id="resi-confirm-warning" class="text-[11px] font-bold text-amber-700"></span>',
+      '      <div class="text-right ml-auto">',
+      '        <span class="text-[10px] font-bold uppercase text-slate-400 block">Estimasi Total</span>',
+      '        <span id="resi-confirm-total" class="text-lg font-black font-mono text-blue-600">Rp 0</span>',
+      '      </div>',
+      '    </div>',
+      '    <div class="flex flex-wrap gap-2 justify-end">',
+      '      <button type="button" onclick="closeResiConfirmModal()" class="px-4 py-2.5 rounded-xl font-bold text-xs text-slate-600 bg-white border border-slate-200 hover:bg-slate-100">Batal</button>',
+      '      <button type="button" id="btn-resi-own-pack" onclick="confirmOwnResiPackOnly()" class="hidden px-4 py-2.5 rounded-xl font-bold text-xs text-sky-700 bg-sky-50 border border-sky-200 hover:bg-sky-100">Tandai Packing Saja</button>',
+      '      <button type="button" onclick="applyPendingResiToForm()" class="px-4 py-2.5 rounded-xl font-black text-xs text-white bg-blue-600 hover:bg-blue-700 shadow-lg shadow-blue-500/20 flex items-center gap-1.5">',
+      '        <i data-lucide="arrow-down-to-line" class="w-4 h-4"></i>',
+      '        <span>Muat ke Form Penjualan</span>',
+      '      </button>',
+      '    </div>',
+      '  </div>',
+      '</div>'
+    ].join('\n');
+    document.body.appendChild(wrap);
+  }
+
+  if (!document.getElementById('modal-resi-pending-list')) {
+    const wrap = document.createElement('div');
+    wrap.id = 'modal-resi-pending-list';
+    wrap.className = 'fixed inset-0 z-[1040] hidden flex items-center justify-center p-3 sm:p-4';
+    wrap.innerHTML = [
+      '<div class="absolute inset-0 bg-slate-900/65 backdrop-blur-sm" onclick="closePendingResiListModal()"></div>',
+      '<div class="relative bg-white rounded-2xl w-full max-w-2xl shadow-2xl flex flex-col max-h-[86vh] overflow-hidden animate-in zoom-in-95 duration-200">',
+      '  <div class="p-4 border-b bg-slate-50 flex items-center justify-between gap-2 shrink-0">',
+      '    <div>',
+      '      <h3 class="text-base font-black text-slate-800 flex items-center gap-2">',
+      '        <i data-lucide="inbox" class="w-5 h-5 text-indigo-600"></i>',
+      '        <span>Daftar Resi Pending</span>',
+      '      </h3>',
+      '      <p class="text-[11px] text-slate-500 mt-0.5">Klik resi untuk memeriksa produk &amp; memuat ke penjualan</p>',
+      '    </div>',
+      '    <div class="flex items-center gap-1.5">',
+      '      <button type="button" onclick="refreshResiPendingList({ renderModal: true })" class="p-2 rounded-xl bg-white border border-slate-200 text-slate-600 hover:bg-slate-100" title="Segarkan">',
+      '        <i data-lucide="refresh-cw" class="w-4 h-4"></i>',
+      '      </button>',
+      '      <button type="button" onclick="closePendingResiListModal()" class="w-8 h-8 rounded-full hover:bg-slate-200 flex items-center justify-center text-slate-500">',
+      '        <i data-lucide="x" class="w-5 h-5"></i>',
+      '      </button>',
+      '    </div>',
+      '  </div>',
+      '  <div class="p-3 border-b bg-white shrink-0">',
+      '    <input type="text" id="resi-pending-search" oninput="renderPendingResiListRows(this.value)" placeholder="Cari no. pesanan, no. resi, toko, atau pelanggan..." class="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm outline-none focus:ring-2 focus:ring-indigo-500">',
+      '  </div>',
+      '  <div id="resi-pending-list-body" class="p-3 overflow-y-auto custom-scrollbar flex-1 space-y-2 bg-slate-50/50"></div>',
+      '</div>'
+    ].join('\n');
+    document.body.appendChild(wrap);
+  }
+
+  _resiState.modalsMounted = true;
+}
+
+// ============================================================================
+// BADGE & PANEL SCAN DI FORM PENJUALAN
+// ============================================================================
+function _updateResiPendingBadges(count) {
+  const n = Math.max(0, Number(count || 0));
+  _resiState.pendingCount = n;
+  document.querySelectorAll('#resi-pending-badge, [data-resi-pending-badge]').forEach((el) => {
+    el.textContent = n > 99 ? '99+' : String(n);
+    el.classList.toggle('hidden', n <= 0);
+  });
+}
+
+function mountResiScanBar() {
+  _ensureResiModalsMounted();
+  const slot = document.getElementById('resi-scan-bar-slot');
+  if (!slot) return;
+
+  const active = window._activePendingResi;
+  const linkedBanner = active
+    ? [
+        '<div class="p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-2">',
+        '  <div class="min-w-0">',
+        '    <p class="text-xs font-black text-emerald-800 flex items-center gap-1.5">',
+        '      <i data-lucide="link-2" class="w-4 h-4 shrink-0"></i>',
+        '      <span class="truncate">Resi Terhubung: ' + _resiEsc(active.no_pesanan) + (active.no_resi ? ' (' + _resiEsc(active.no_resi) + ')' : '') + '</span>',
+        '    </p>',
+        '    <p class="text-[11px] text-emerald-700 mt-0.5">' + _resiEsc(active.shop_label || active.platform || '-') + ' • Akan dikunci otomatis saat tombol Proses &amp; Simpan ditekan.</p>',
+        '  </div>',
+        '  <button type="button" onclick="clearLinkedPendingResi()" class="px-3 py-1.5 rounded-lg bg-white border border-emerald-300 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 shrink-0">Lepas Resi</button>',
+        '</div>'
+      ].join('\n')
+    : '';
+
+  const badgeCls = _resiState.pendingCount > 0 ? '' : 'hidden';
+
+  slot.innerHTML = [
+    '<div class="modern-card p-3.5 sm:p-4 space-y-2.5 border-indigo-100">',
+    '  <div class="flex flex-wrap items-center justify-between gap-2">',
+    '    <label for="resi-scan-input" class="text-[10px] font-extrabold uppercase tracking-wider text-indigo-700 flex items-center gap-1.5">',
+    '      <i data-lucide="scan-line" class="w-3.5 h-3.5"></i>',
+    '      <span>Scan Resi / Cek Pending E-Commerce</span>',
+    '    </label>',
+    '    <button type="button" onclick="openPendingResiListModal()" class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[11px] font-bold flex items-center gap-1.5 transition-all">',
+    '      <i data-lucide="inbox" class="w-3.5 h-3.5"></i>',
+    '      <span>Pending</span>',
+    '      <span id="resi-pending-badge" class="' + badgeCls + ' px-1.5 py-0.2 rounded-full bg-indigo-600 text-white text-[10px] font-black leading-tight">' + (_resiState.pendingCount > 99 ? '99+' : _resiState.pendingCount) + '</span>',
+    '    </button>',
+    '  </div>',
+    '  <div class="flex gap-2">',
+    '    <div class="relative flex-1 min-w-0">',
+    '      <i data-lucide="barcode" class="absolute left-3 top-2.5 w-4 h-4 text-slate-400"></i>',
+    '      <input type="text" id="resi-scan-input" autocomplete="off" enterkeyhint="search"',
+    '        placeholder="Scan barcode resi atau ketik no. pesanan + Enter..."',
+    '        onkeydown="if(event.key === \'Enter\'){ event.preventDefault(); lookupAndPromptResi(this.value); }"',
+    '        class="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs sm:text-sm font-mono font-bold uppercase text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500">',
+    '    </div>',
+    '    <button type="button" onclick="lookupAndPromptResi(document.getElementById(\'resi-scan-input\')?.value)" class="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shrink-0">Cek</button>',
+    '    <button type="button" onclick="bukaScannerResi()" title="Scan dengan Kamera" class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold flex items-center gap-1 shrink-0">',
+    '      <i data-lucide="camera" class="w-4 h-4"></i>',
+    '      <span class="hidden sm:inline">Kamera</span>',
+    '    </button>',
+    '  </div>',
+    linkedBanner,
+    '</div>'
+  ].join('\n');
+
+  _resiIcons(slot);
+}
+
+function bukaScannerResi() {
+  if (typeof window.bukaScanner !== 'function') {
+    _resiToast('error', 'Modul kamera scanner belum tersedia.');
+    return;
+  }
+  window.bukaScanner((decodedText) => {
+    lookupAndPromptResi(decodedText);
+  }, 'resi-scan-input');
+}
+
+function clearLinkedPendingResi(options = {}) {
+  const had = Boolean(window._activePendingResi);
+  window._activePendingResi = null;
+  if (had && !options.silent) {
+    _resiToast('info', 'Kaitan resi dilepas dari form penjualan.');
+  }
+  mountResiScanBar();
+}
+
+// ============================================================================
+// AMBIL & TAMPILKAN DAFTAR PENDING RESI
+// ============================================================================
+async function refreshResiPendingList(options = {}) {
+  if (!supabaseClient) return _resiState.pendingRows;
+  const limit = Number(options.limit || 50);
+
+  try {
+    const { data, error } = await supabaseClient.rpc('list_pending_resi', { p_limit: limit });
+    if (error) {
+      console.warn('[resi-pending] list_pending_resi error:', error.message);
+      if (options.showError) {
+        _resiToast('error', 'Gagal memuat resi pending: ' + error.message, 4000);
+      }
+      return _resiState.pendingRows;
+    }
+
+    const total = Number(data?.total_pending ?? 0);
+    const items = Array.isArray(data?.items) ? data.items : [];
+    _resiState.pendingRows = items;
+    _updateResiPendingBadges(total);
+
+    if (options.renderModal) {
+      renderPendingResiListRows(document.getElementById('resi-pending-search')?.value || '');
+    }
+    return items;
+  } catch (err) {
+    console.warn('[resi-pending] refresh exception:', err);
+    return _resiState.pendingRows;
+  }
+}
+
+async function openPendingResiListModal() {
+  _ensureResiModalsMounted();
+  const modal = document.getElementById('modal-resi-pending-list');
+  if (!modal) return;
+  modal.classList.remove('hidden');
+  modal.style.display = 'flex';
+  activeModal = 'modal-resi-pending-list';
+
+  const body = document.getElementById('resi-pending-list-body');
+  if (body) {
+    body.innerHTML = '<div class="py-10 text-center text-xs font-bold text-slate-400">Memuat daftar resi pending...</div>';
+  }
+  await refreshResiPendingList({ renderModal: true, showError: true });
+  _resiIcons(modal);
+}
+
+function closePendingResiListModal() {
+  const modal = document.getElementById('modal-resi-pending-list');
+  if (!modal) return;
+  modal.classList.add('hidden');
+  modal.style.display = 'none';
+  if (activeModal === 'modal-resi-pending-list') activeModal = null;
+}
+
+function renderPendingResiListRows(searchText = '') {
+  const body = document.getElementById('resi-pending-list-body');
+  if (!body) return;
+
+  const q = String(searchText || '').trim().toLowerCase();
+  const rows = (_resiState.pendingRows || []).filter((r) => {
+    if (!q) return true;
+    return [r.no_pesanan, r.no_resi, r.shop_label, r.platform, r.pelanggan_nama]
+      .some((v) => String(v || '').toLowerCase().includes(q));
+  });
+
+  if (!rows.length) {
+    body.innerHTML = '<div class="py-10 text-center text-xs font-medium text-slate-400 bg-white rounded-xl border border-dashed border-slate-200">Tidak ada resi pending yang cocok.</div>';
+    return;
+  }
+
+  body.innerHTML = rows.map((r) => {
+    const typeBadge = String(r.account_type || '').toUpperCase() === 'OWN'
+      ? '<span class="px-1.5 py-0.5 rounded bg-sky-100 text-sky-700 text-[9px] font-black uppercase">OWN</span>'
+      : '<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-[9px] font-black uppercase">PARTNER</span>';
+    const unmapped = Number(r.unmapped_count || 0) > 0
+      ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[9px] font-black">' + r.unmapped_count + ' belum dipetakan</span>'
+      : '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[9px] font-bold">Semua terpetakan</span>';
+    const lookupKey = r.no_resi || r.no_pesanan || '';
+
+    return [
+      '<button type="button" onclick="closePendingResiListModal(); lookupAndPromptResi(\'' + _resiAttr(lookupKey) + '\')" class="w-full text-left p-3.5 rounded-xl bg-white border border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/40 transition-all shadow-sm">',
+      '  <div class="flex items-start justify-between gap-2">',
+      '    <div class="min-w-0 space-y-1">',
+      '      <div class="flex flex-wrap items-center gap-1.5">',
+      '        ' + typeBadge,
+      '        <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[9px] font-bold uppercase">' + _resiEsc(r.platform || '-') + '</span>',
+      '        <span class="text-xs font-black text-slate-800 truncate">' + _resiEsc(r.shop_label || '-') + '</span>',
+      '      </div>',
+      '      <p class="text-xs font-mono font-bold text-indigo-700">Pesanan: ' + _resiEsc(r.no_pesanan) + (r.no_resi ? ' • Resi: ' + _resiEsc(r.no_resi) : '') + '</p>',
+      '      <p class="text-[11px] text-slate-500">' + _resiEsc(r.pelanggan_nama || 'Pelanggan belum ditautkan') + ' • ' + _resiEsc(_formatResiDateTime(r.created_at)) + '</p>',
+      '      <div class="flex flex-wrap gap-1.5 pt-0.5">' + unmapped + '</div>',
+      '    </div>',
+      '    <div class="text-right shrink-0">',
+      '      <p class="text-xs font-black font-mono text-slate-800">' + _resiRp(r.est_total || 0) + '</p>',
+      '      <p class="text-[10px] text-slate-400 mt-0.5">' + Number(r.item_count || 0) + ' item</p>',
+      '    </div>',
+      '  </div>',
+      '</button>'
+    ].join('\n');
+  }).join('\n');
+}
+
+// ============================================================================
+// LOOKUP RESI & MODAL KONFIRMASI PRODUK
+// ============================================================================
+async function lookupAndPromptResi(rawCode) {
+  const cleanCode = _normalizeResiCode(rawCode);
+  if (!cleanCode) {
+    _resiToast('warning', 'Masukkan atau scan nomor resi / nomor pesanan.');
+    return false;
+  }
+  if (_resiState.scanBusy) return false;
+  if (!supabaseClient) {
+    _resiToast('error', 'Perangkat sedang offline.');
+    return false;
+  }
+
+  _ensureResiModalsMounted();
+  _resiState.scanBusy = true;
+  if (typeof showLoading === 'function') showLoading('Mencari data resi...');
+
+  try {
+    const { data, error } = await supabaseClient.rpc('lookup_pending_resi', { p_code: cleanCode });
+    if (error) {
+      throw new Error(error.message || 'Gagal memeriksa resi di database.');
+    }
+
+    if (!data || !data.found) {
+      if (window.Swal) {
+        await window.Swal.fire({
+          icon: 'warning',
+          title: 'Resi Tidak Ditemukan',
+          html: 'Kode <b>' + _resiEsc(cleanCode) + '</b> belum ada di daftar pending.<br><span class="text-xs text-slate-500">Pastikan foto/PDF resi sudah dikirim ke bot Telegram &amp; berhasil disimpan.</span>',
+          confirmButtonColor: '#2563eb'
+        });
+      } else {
+        _resiToast('warning', 'Resi ' + cleanCode + ' tidak ditemukan di daftar pending.');
+      }
+      return false;
+    }
+
+    const resi = data.resi || {};
+
+    if (resi.status === 'CANCELLED') {
+      if (window.Swal) {
+        await window.Swal.fire({
+          icon: 'error',
+          title: 'RESI SUDAH DIBATALKAN',
+          html: 'Pesanan <b>' + _resiEsc(resi.no_pesanan) + '</b> berstatus <b>CANCELLED</b>. Jangan input atau kirim paket ini.',
+          confirmButtonColor: '#ef4444'
+        });
+      } else {
+        _resiToast('error', 'RESI DIBATALKAN: ' + resi.no_pesanan, 4500);
+      }
+      return false;
+    }
+
+    if (!data.is_pending || resi.status === 'CONFIRMED' || resi.transaksi_id) {
+      if (window.Swal) {
+        await window.Swal.fire({
+          icon: 'warning',
+          title: 'Resi Sudah Pernah Diinput',
+          html: [
+            '<div class="text-left text-xs space-y-1 bg-amber-50 p-3 rounded-xl border border-amber-200">',
+            '  <p><b>Pesanan:</b> ' + _resiEsc(resi.no_pesanan) + '</p>',
+            '  <p><b>No. Resi:</b> ' + _resiEsc(resi.no_resi || '-') + '</p>',
+            '  <p><b>ID Transaksi:</b> <span class="font-mono font-bold">' + _resiEsc(resi.transaksi_id || '(Packing tanpa transaksi)') + '</span></p>',
+            '  <p><b>Petugas:</b> ' + _resiEsc(resi.packed_by || '-') + '</p>',
+            '  <p><b>Waktu:</b> ' + _resiEsc(_formatResiDateTime(resi.packed_at)) + '</p>',
+            '</div>'
+          ].join('\n'),
+          confirmButtonColor: '#f59e0b'
+        });
+      } else {
+        _resiToast('warning', 'Resi sudah pernah dikonfirmasi (' + (resi.transaksi_id || 'CONFIRMED') + ').');
+      }
+      return false;
+    }
+
+    // Pastikan cache master stok & pelanggan siap sebelum modal dibuka
+    if (!Array.isArray(productMaster) || !productMaster.length) {
+      if (typeof fetchMasterStock === 'function') await fetchMasterStock({ silent: true });
+    }
+    if (!Array.isArray(dataPelangganGlobal) || !dataPelangganGlobal.length) {
+      if (typeof fetchPelanggan === 'function') await fetchPelanggan({ silent: true });
+    }
+
+    _openResiConfirmModal(data);
+    return true;
+  } catch (err) {
+    console.error('[resi-pending] lookup error:', err);
+    _resiToast('error', err.message || 'Gagal mencari resi.', 4000);
+    return false;
+  } finally {
+    _resiState.scanBusy = false;
+    if (typeof hideLoading === 'function') hideLoading();
+  }
+}
+
+function _openResiConfirmModal(lookupData) {
+  _resiState.currentLookup = lookupData;
+  const resi = lookupData.resi || {};
+  const custObj = _findPelangganForResi(resi);
+  const rawItems = Array.isArray(lookupData.items) ? lookupData.items : [];
+
+  _resiState.editableItems = rawItems.map((it) => {
+    let matchedStock = null;
+    if (it.stock_ref && typeof getStockById === 'function') {
+      matchedStock = getStockById(it.stock_ref);
+    }
+    if (!matchedStock && it.stock_name && typeof getStockByName === 'function') {
+      matchedStock = getStockByName(it.stock_name);
+    }
+    if (!matchedStock && it.stock_ref && typeof getStockByName === 'function') {
+      matchedStock = getStockByName(it.stock_ref);
+    }
+
+    const mult = Math.max(0.001, Number(it.qty_multiplier || 1));
+    const billedQty = Math.max(1, Math.round(Number(it.billed_qty || (Number(it.raw_qty || 1) * mult))));
+    let unitPrice = Math.max(0, Number(it.unit_price || 0));
+    if (unitPrice <= 0 && matchedStock && typeof getHargaBerlaku === 'function') {
+      unitPrice = Number(getHargaBerlaku(matchedStock, custObj) || 0);
+    }
+
+    return {
+      resi_item_id: it.id,
+      raw_product_name: it.raw_product_name || '-',
+      raw_variant: it.raw_variant || '',
+      raw_qty: Number(it.raw_qty || 1),
+      qty_multiplier: mult,
+      stok_id: matchedStock ? matchedStock.id : null,
+      stock_name: matchedStock ? matchedStock.nama_barang : '',
+      kategori: matchedStock ? matchedStock.kategori : '',
+      sisa_stok: matchedStock ? matchedStock.sisa_stok : null,
+      qty: billedQty,
+      unit_price: Math.round(unitPrice),
+      had_decimal_qty: Math.abs(Number(it.billed_qty || 0) - billedQty) > 0.001,
+      search_query: ''
+    };
+  });
+
+  const subtitle = document.getElementById('resi-confirm-subtitle');
+  const meta = document.getElementById('resi-confirm-meta');
+  const btnOwnPack = document.getElementById('btn-resi-own-pack');
+
+  if (subtitle) {
+    subtitle.textContent = (resi.platform || 'MARKETPLACE') + ' • ' + (resi.shop_label || '-') + ' • ' + resi.no_pesanan;
+  }
+
+  if (meta) {
+    const isOwn = String(resi.account_type || '').toUpperCase() === 'OWN';
+    meta.innerHTML = [
+      '<div class="flex flex-wrap items-center gap-2">',
+      '  <span class="px-2 py-0.5 rounded-full text-[10px] font-black uppercase ' + (isOwn ? 'bg-sky-100 text-sky-700' : 'bg-amber-100 text-amber-700') + '">' + _resiEsc(resi.account_type || 'PARTNER') + '</span>',
+      '  <span class="font-mono font-bold text-slate-800">Pesanan: ' + _resiEsc(resi.no_pesanan) + '</span>',
+      '  <span class="font-mono text-slate-600">Resi: ' + _resiEsc(resi.no_resi || '-') + '</span>',
+      '  <span class="text-slate-700">Pelanggan: <b>' + _resiEsc(custObj ? custObj.nama : (resi.pelanggan_nama || 'Belum ditautkan')) + '</b></span>',
+      '</div>'
+    ].join('\n');
+  }
+
+  if (btnOwnPack) {
+    btnOwnPack.classList.toggle('hidden', String(resi.account_type || '').toUpperCase() !== 'OWN');
+  }
+
+  _renderResiConfirmItems();
+
+  const modal = document.getElementById('modal-resi-confirm');
+  if (modal) {
+    modal.classList.remove('hidden');
+    modal.style.display = 'flex';
+    activeModal = 'modal-resi-confirm';
+    _resiIcons(modal);
+  }
+}
+
+function _buildStockOptionsHtml(selectedId, queryText) {
+  const q = String(queryText || '').trim().toLowerCase();
+  const list = Array.isArray(productMaster) ? productMaster : [];
+  const filtered = list.filter((p) => {
+    if (!q) return true;
+    return String(p.nama_barang || '').toLowerCase().includes(q) || String(p.kategori || '').toLowerCase().includes(q);
+  }).slice(0, 120);
+
+  if (selectedId !== null && selectedId !== undefined) {
+    const cur = list.find((p) => String(p.id) === String(selectedId));
+    if (cur && !filtered.some((p) => String(p.id) === String(selectedId))) {
+      filtered.unshift(cur);
+    }
+  }
+
+  let html = '<option value="">-- Pilih barang stok --</option>';
+  html += filtered.map((p) => {
+    const sel = (selectedId !== null && String(p.id) === String(selectedId)) ? ' selected' : '';
+    return '<option value="' + _resiAttr(p.id) + '"' + sel + '>' + _resiEsc(p.nama_barang) + ' (Stok: ' + Number(p.sisa_stok || 0) + ')</option>';
+  }).join('');
+  return html;
+}
+
+function _renderResiConfirmItems() {
+  const container = document.getElementById('resi-confirm-items');
+  if (!container) return;
+
+  if (!_resiState.editableItems.length) {
+    container.innerHTML = '<div class="p-6 text-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-xl">Resi ini tidak memiliki rincian item.</div>';
+    _updateResiConfirmSummary();
+    return;
+  }
+
+  container.innerHTML = _resiState.editableItems.map((it, idx) => {
+    const mapped = Boolean(it.stok_id);
+    const sub = Math.max(0, Number(it.qty || 0) * Number(it.unit_price || 0));
+    const cardCls = mapped ? 'bg-white border-slate-200' : 'bg-amber-50/60 border-amber-300';
+    const statusBadge = mapped
+      ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[9px] font-bold">Stok: ' + Number(it.sisa_stok ?? 0) + '</span>'
+      : '<span class="px-1.5 py-0.5 rounded bg-amber-200 text-amber-800 text-[9px] font-black uppercase">Belum Dipetakan</span>';
+    const multBadge = it.qty_multiplier !== 1
+      ? '<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 text-[9px] font-bold">x' + it.qty_multiplier + '</span>'
+      : '';
+
+    return [
+      '<div class="p-3 rounded-xl border ' + cardCls + ' space-y-2.5">',
+      '  <div class="flex flex-wrap items-start justify-between gap-2">',
+      '    <div class="min-w-0 flex-1">',
+      '      <p class="text-xs font-bold text-slate-800 leading-snug">' + _resiEsc(it.raw_product_name) + (it.raw_variant ? ' <span class="text-slate-500 font-medium">/ ' + _resiEsc(it.raw_variant) + '</span>' : '') + '</p>',
+      '      <div class="flex flex-wrap items-center gap-1 mt-1">',
+      '        <span class="text-[10px] text-slate-500">Qty resi: <b>' + it.raw_qty + '</b></span>',
+      '        ' + multBadge,
+      '        ' + statusBadge,
+      it.had_decimal_qty ? '        <span class="text-[10px] text-rose-600 font-bold">Qty dibulatkan</span>' : '',
+      '      </div>',
+      '    </div>',
+      '    <span id="resi-item-sub-' + idx + '" class="text-xs font-black font-mono text-slate-800 shrink-0">' + _resiRp(sub) + '</span>',
+      '  </div>',
+      '  <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">',
+      '    <div class="sm:col-span-6 space-y-1">',
+      '      <input type="text" value="' + _resiAttr(it.search_query || '') + '" oninput="filterResiConfirmStock(' + idx + ', this.value)" placeholder="Filter barang stok..." class="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] outline-none focus:ring-1 focus:ring-blue-500">',
+      '      <select id="resi-item-stock-' + idx + '" onchange="selectResiConfirmStock(' + idx + ', this.value)" class="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-[11px] font-bold uppercase outline-none focus:ring-2 focus:ring-blue-500">',
+      '        ' + _buildStockOptionsHtml(it.stok_id, it.search_query),
+      '      </select>',
+      '    </div>',
+      '    <div class="sm:col-span-2">',
+      '      <label class="block text-[9px] font-bold uppercase text-slate-400 mb-0.5">Qty Jual</label>',
+      '      <input type="number" min="1" value="' + Number(it.qty || 1) + '" oninput="updateResiConfirmField(' + idx + ', \'qty\', this.value)" class="w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-black text-center outline-none">',
+      '    </div>',
+      '    <div class="sm:col-span-4">',
+      '      <label class="block text-[9px] font-bold uppercase text-slate-400 mb-0.5">Harga Satuan</label>',
+      '      <input type="text" inputmode="numeric" value="' + (it.unit_price > 0 ? _resiMask(it.unit_price) : '') + '" oninput="maskNominal(this); updateResiConfirmField(' + idx + ', \'price\', this.value)" placeholder="0" class="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold text-right font-mono outline-none">',
+      '    </div>',
+      '  </div>',
+      '</div>'
+    ].join('\n');
+  }).join('\n');
+
+  _updateResiConfirmSummary();
+}
+
+function filterResiConfirmStock(idx, queryText) {
+  const it = _resiState.editableItems[idx];
+  if (!it) return;
+  it.search_query = String(queryText || '');
+  const sel = document.getElementById('resi-item-stock-' + idx);
+  if (sel) sel.innerHTML = _buildStockOptionsHtml(it.stok_id, it.search_query);
+}
+
+function selectResiConfirmStock(idx, stokId) {
+  const it = _resiState.editableItems[idx];
+  if (!it) return;
+  const stock = (stokId && typeof getStockById === 'function') ? getStockById(stokId) : null;
+  if (!stock) {
+    it.stok_id = null;
+    it.stock_name = '';
+    it.sisa_stok = null;
+    it.kategori = '';
+  } else {
+    it.stok_id = stock.id;
+    it.stock_name = stock.nama_barang;
+    it.sisa_stok = stock.sisa_stok;
+    it.kategori = stock.kategori || '';
+    if (it.unit_price <= 0 && typeof getHargaBerlaku === 'function') {
+      const custObj = _findPelangganForResi(_resiState.currentLookup?.resi);
+      it.unit_price = Math.round(Number(getHargaBerlaku(stock, custObj) || 0));
+    }
+  }
+  _renderResiConfirmItems();
+}
+
+function updateResiConfirmField(idx, field, val) {
+  const it = _resiState.editableItems[idx];
+  if (!it) return;
+  if (field === 'qty') {
+    const q = parseInt(val || '1', 10);
+    it.qty = Number.isFinite(q) && q > 0 ? q : 1;
+  } else if (field === 'price') {
+    it.unit_price = Math.max(0, _resiUnmask(val));
+  }
+  const subEl = document.getElementById('resi-item-sub-' + idx);
+  if (subEl) subEl.textContent = _resiRp(it.qty * it.unit_price);
+  _updateResiConfirmSummary();
+}
+
+function _updateResiConfirmSummary() {
+  const total = _resiState.editableItems.reduce((s, it) => s + (Number(it.qty || 0) * Number(it.unit_price || 0)), 0);
+  const unmapped = _resiState.editableItems.filter((it) => !it.stok_id).length;
+  const zeroPrice = _resiState.editableItems.filter((it) => Number(it.unit_price || 0) <= 0).length;
+
+  const totEl = document.getElementById('resi-confirm-total');
+  const warnEl = document.getElementById('resi-confirm-warning');
+  if (totEl) totEl.textContent = _resiRp(total);
+  if (warnEl) {
+    const msgs = [];
+    if (unmapped > 0) msgs.push(unmapped + ' item belum dipetakan ke stok');
+    if (zeroPrice > 0) msgs.push(zeroPrice + ' item harga Rp 0');
+    warnEl.textContent = msgs.join(' • ');
+  }
+}
+
+function closeResiConfirmModal() {
+  const modal = document.getElementById('modal-resi-confirm');
+  if (!modal) return;
+  modal.classList.add('hidden');
+  modal.style.display = 'none';
+  if (activeModal === 'modal-resi-confirm') activeModal = null;
+}
+
+// ============================================================================
+// MUAT RESI KE FORM PENJUALAN & PENGUNCIAN TRANSAKSI
+// ============================================================================
+async function applyPendingResiToForm() {
+  const lookup = _resiState.currentLookup;
+  if (!lookup || !lookup.resi) return false;
+  const resi = lookup.resi;
+
+  if (!_resiState.editableItems.length) {
+    _resiToast('warning', 'Tidak ada item untuk dimuat.');
+    return false;
+  }
+
+  const unmapped = _resiState.editableItems.filter((it) => !it.stok_id);
+  if (unmapped.length > 0 && window.Swal) {
+    const ask = await window.Swal.fire({
+      icon: 'warning',
+      title: unmapped.length + ' Item Belum Dipetakan',
+      text: 'Item yang belum dipilih barang stoknya akan masuk sebagai item manual (tidak memotong stok otomatis). Lanjutkan?',
+      showCancelButton: true,
+      confirmButtonText: 'Ya, Tetap Muat',
+      cancelButtonText: 'Pilih Stok Dulu',
+      confirmButtonColor: '#2563eb'
+    });
+    if (!ask.isConfirmed) return false;
+  }
+
+  closeResiConfirmModal();
+
+  // Pastikan sedang berada di tab Penjualan dan keluar dari edit mode transaksi lama
+  editMode = false;
+  activeEditId = null;
+  activeEditTrx = null;
+  if (!document.getElementById('kasir-items-container') && typeof window.changeTab === 'function') {
+    window.changeTab('penjualan');
+  }
+
+  // Kosongkan cartItems sementara agar event activePelangganChanged tidak menimpa harga snapshot resi
+  cartItems = [];
+  const custObj = _findPelangganForResi(resi);
+  activePelangganObj = custObj;
+
+  const pelInput = document.getElementById('pelanggan');
+  if (pelInput) pelInput.value = custObj ? custObj.nama : '';
+  window.dispatchEvent(new CustomEvent('activePelangganChanged', {
+    detail: { pelanggan: custObj }
+  }));
+
+  cartItems = _resiState.editableItems.map((it) => {
+    const stock = (it.stok_id && typeof getStockById === 'function') ? getStockById(it.stok_id) : null;
+    const masterPrice = (stock && typeof getHargaBerlaku === 'function')
+      ? Number(getHargaBerlaku(stock, custObj) || 0)
+      : Number(it.unit_price || 0);
+    return {
+      stok_id: it.stok_id || null,
+      nama_barang: String(it.stock_name || it.raw_product_name || '').trim().toUpperCase(),
+      qty: Math.max(1, Number(it.qty || 1)),
+      harga: Math.max(0, Number(it.unit_price || 0)),
+      harga_master: masterPrice,
+      kategori: String(it.kategori || '').trim(),
+      is_manual: !it.stok_id,
+      max_qty: null,
+      special_rule: null
+    };
+  });
+
+  window._activePendingResi = {
+    id: resi.id,
+    no_pesanan: resi.no_pesanan,
+    no_resi: resi.no_resi,
+    platform: resi.platform,
+    shop_label: resi.shop_label,
+    account_type: resi.account_type,
+    toko_kode: resi.toko_kode
+  };
+
+  if (typeof renderCartRows === 'function') renderCartRows();
+  if (typeof calcTotal === 'function') calcTotal();
+
+  const noteEl = document.getElementById('pj-catatan');
+  if (noteEl) {
+    noteEl.value = '[' + (resi.platform || 'ECOM') + '] Pesanan ' + resi.no_pesanan + (resi.no_resi ? ' / Resi ' + resi.no_resi : '');
+  }
+
+  const refEl = document.getElementById('pj-metode-ref-input');
+  if (refEl && !refEl.value) {
+    refEl.value = resi.no_pesanan || '';
+  }
+
+  const scanInput = document.getElementById('resi-scan-input');
+  if (scanInput) scanInput.value = '';
+
+  mountResiScanBar();
+
+  const hasZero = cartItems.some((c) => Number(c.harga || 0) <= 0);
+  _resiToast(
+    hasZero ? 'warning' : 'success',
+    hasZero
+      ? 'Resi ' + resi.no_pesanan + ' dimuat. Lengkapi harga Rp 0 & cek metode bayar sebelum menyimpan.'
+      : cartItems.length + ' item dari resi ' + resi.no_pesanan + ' siap diproses.',
+    4000
+  );
+  return true;
+}
+
+async function confirmOwnResiPackOnly() {
+  const resi = _resiState.currentLookup?.resi;
+  if (!resi || !supabaseClient) return false;
+
+  if (window.Swal) {
+    const ask = await window.Swal.fire({
+      icon: 'question',
+      title: 'Tandai Packing Saja?',
+      html: 'Resi <b>' + _resiEsc(resi.no_pesanan) + '</b> akan dikunci menjadi <b>CONFIRMED</b> tanpa membuat transaksi kasir dan tanpa memotong stok otomatis.',
+      showCancelButton: true,
+      confirmButtonText: 'Ya, Tandai Packing',
+      cancelButtonText: 'Batal',
+      confirmButtonColor: '#0284c7'
+    });
+    if (!ask.isConfirmed) return false;
+  }
+
+  try {
+    if (typeof showLoading === 'function') showLoading('Mengunci status resi...');
+    const { data, error } = await supabaseClient.rpc('confirm_resi_link', {
+      p_resi_log_id: resi.id,
+      p_transaksi_id: null,
+      p_packed_by: _getPackedByLabel()
+    });
+    if (error) throw new Error(error.message);
+    if (!data || !data.ok) {
+      throw new Error(data?.reason === 'ALREADY_CONFIRMED' ? 'Resi sudah dikonfirmasi sebelumnya.' : ('Gagal mengunci resi: ' + (data?.reason || 'unknown')));
+    }
+    closeResiConfirmModal();
+    await refreshResiPendingList();
+    _resiToast('success', 'Resi ' + resi.no_pesanan + ' ditandai CONFIRMED (packing).');
+    return true;
+  } catch (err) {
+    _resiToast('error', err.message, 4000);
+    return false;
+  } finally {
+    if (typeof hideLoading === 'function') hideLoading();
+  }
+}
+
+async function confirmLinkedPendingResi(savedTrxId) {
+  const active = window._activePendingResi;
+  if (!active || !active.id || !supabaseClient) return true;
+
+  try {
+    const { data, error } = await supabaseClient.rpc('confirm_resi_link', {
+      p_resi_log_id: active.id,
+      p_transaksi_id: String(savedTrxId),
+      p_packed_by: _getPackedByLabel()
+    });
+
+    if (error || !data || !data.ok) {
+      const reason = error?.message || data?.reason || 'UNKNOWN';
+      if (window.Swal) {
+        await window.Swal.fire({
+          icon: 'warning',
+          title: 'Transaksi Tersimpan, Kaitan Resi Perlu Dicek',
+          html: 'Transaksi <b>' + _resiEsc(savedTrxId) + '</b> berhasil disimpan, namun resi <b>' + _resiEsc(active.no_pesanan) + '</b> gagal dikunci otomatis.<br><span class="text-xs text-slate-500">Alasan: ' + _resiEsc(reason) + (data?.transaksi_id ? ' (sudah terhubung ke ' + _resiEsc(data.transaksi_id) + ')' : '') + '</span>',
+          confirmButtonColor: '#f59e0b'
+        });
+      } else {
+        _resiToast('warning', 'TRX tersimpan, tapi resi gagal dikunci: ' + reason, 5000);
+      }
+      return false;
+    }
+
+    window._activePendingResi = null;
+    await refreshResiPendingList();
+    _resiToast('success', 'Resi ' + active.no_pesanan + ' dikunci ke transaksi ' + savedTrxId + '.', 3500);
+    return true;
+  } catch (err) {
+    console.error('[resi-pending] confirmLinkedPendingResi error:', err);
+    _resiToast('warning', 'TRX ' + savedTrxId + ' tersimpan, tapi gagal mengunci resi: ' + err.message, 5000);
+    return false;
+  }
+}
+
+// ============================================================================
+// REALTIME KHUSUS resi_import_log & INIT
+// ============================================================================
+function setupResiPendingRealtime() {
+  if (!supabaseClient || typeof supabaseClient.channel !== 'function') return null;
+  if (_resiState.rtChannel) {
+    try { supabaseClient.removeChannel(_resiState.rtChannel); } catch (_) {}
+    _resiState.rtChannel = null;
+  }
+
+  const ch = supabaseClient.channel('kasir-resi-pending-realtime');
+  ch.on('postgres_changes', { event: '*', schema: 'public', table: 'resi_import_log' }, () => {
+    clearTimeout(_resiState.rtTimer);
+    _resiState.rtTimer = setTimeout(() => {
+      refreshResiPendingList({
+        renderModal: Boolean(document.getElementById('modal-resi-pending-list') && !document.getElementById('modal-resi-pending-list').classList.contains('hidden'))
+      });
+    }, 400);
+  });
+  ch.subscribe();
+  _resiState.rtChannel = ch;
+  return ch;
+}
+
+function _initResiPendingModule() {
+  if (_resiState.listenersBound) return;
+  _resiState.listenersBound = true;
+
+  _ensureResiModalsMounted();
+  mountResiScanBar();
+  refreshResiPendingList();
+  setupResiPendingRealtime();
+
+  window.addEventListener('online', () => refreshResiPendingList());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refreshResiPendingList();
+  });
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', _initResiPendingModule);
+} else {
+  _initResiPendingModule();
+}
+
+window.mountResiScanBar = mountResiScanBar;
+window.bukaScannerResi = bukaScannerResi;
+window.lookupAndPromptResi = lookupAndPromptResi;
+window.openPendingResiListModal = openPendingResiListModal;
+window.closePendingResiListModal = closePendingResiListModal;
+window.renderPendingResiListRows = renderPendingResiListRows;
+window.refreshResiPendingList = refreshResiPendingList;
+window.closeResiConfirmModal = closeResiConfirmModal;
+window.filterResiConfirmStock = filterResiConfirmStock;
+window.selectResiConfirmStock = selectResiConfirmStock;
+window.updateResiConfirmField = updateResiConfirmField;
+window.applyPendingResiToForm = applyPendingResiToForm;
+window.confirmOwnResiPackOnly = confirmOwnResiPackOnly;
+window.confirmLinkedPendingResi = confirmLinkedPendingResi;
+window.clearLinkedPendingResi = clearLinkedPendingResi;
