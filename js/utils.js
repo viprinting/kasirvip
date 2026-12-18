@@ -652,3 +652,18 @@ function getSelectedPaymentMethod(radioGroupName, resolveCash = true) {
   }
   return val;
 }
+
+/* kasirvip-no-wheel-number-start */
+(function () {
+  if (typeof document === 'undefined' || window._kasirvipNoWheelNumberBound) return;
+  window._kasirvipNoWheelNumberBound = true;
+
+  document.addEventListener('wheel', function (e) {
+    const el = e.target;
+    if (!el || el.tagName !== 'INPUT' || String(el.type || '').toLowerCase() !== 'number') return;
+    if (document.activeElement === el) {
+      el.blur();
+    }
+  }, { capture: true, passive: false });
+})();
+/* kasirvip-no-wheel-number-end */
