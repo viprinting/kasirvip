@@ -307,6 +307,10 @@ async function loginAdmin(adminKodeOrObj = null) {
     cachedAdminLoginOk = true;
     try {
       localStorage.setItem(STORAGE_KEYS.ADMIN_SESSION, '1');
+      if (password && typeof sha256Hex === 'function') {
+        const verifiedHash = String(await sha256Hex(password)).trim().toLowerCase();
+        sessionStorage.setItem('kasirvip_admin_sha256', verifiedHash);
+      }
     } catch (_) {}
     if (typeof toast === 'function') toast('success', `Selamat datang, ${adminShop.label_tampil}!`);
     return selectShop(adminShop.kode, { skipAuth: true });
@@ -467,6 +471,7 @@ async function resetShop(skipConfirm = false) {
     localStorage.removeItem(STORAGE_KEYS.SHOP_CODE);
     localStorage.removeItem(STORAGE_KEYS.SHOP_NAME);
     localStorage.removeItem(STORAGE_KEYS.ADMIN_SESSION);
+    sessionStorage.removeItem('kasirvip_admin_sha256');
   } catch (_) {}
 
   currentShop = '';
