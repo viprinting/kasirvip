@@ -585,7 +585,8 @@ async function fetchTransactions(options = {}) {
   const pMetode = (selMethods.length === 1) ? String(selMethods[0]).trim() : null;
 
   const pSearch = String(_riwayatState.search || '').trim() || null;
-  const pShowDeleted = Boolean(_riwayatState.showDeleted);
+  if (typeof _riwayatState.showDeleted !== 'boolean') _riwayatState.showDeleted = false;
+  const pShowDeleted = _riwayatState.showDeleted;
   const pOnlyRevisi = Boolean(_riwayatState.onlyRevisi);
 
   if (options.showLoading && typeof showLoading === 'function') {
@@ -606,18 +607,27 @@ async function fetchTransactions(options = {}) {
       const remaining = MAX_TOTAL_ROWS - collected.length;
       const batchLimit = Math.min(RPC_BATCH_SIZE, remaining);
 
-      const { data: rpcRes, error: rpcErr } = await supabaseClient.rpc('get_riwayat_transaksi', {
-        p_start:        isoRange.startIso,
-        p_end:          isoRange.endIso,
+      const normIso = (v) => {
+        if (!v) return null;
+        const d = new Date(v);
+        return Number.isNaN(d.getTime()) ? String(v) : d.toISOString();
+      };
+      const rpcParams = {
+        p_start:        normIso(isoRange.startIso),
+        p_end:          normIso(isoRange.endIso),
         p_kategori:     pKategori,
         p_metode:       pMetode,
         p_search:       pSearch,
         p_toko_kode:    pToko,
-        p_show_deleted: pShowDeleted,
-        p_only_revisi:  pOnlyRevisi,
+        p_show_deleted: Boolean(pShowDeleted),
+        p_only_revisi:  Boolean(pOnlyRevisi),
         p_limit:        batchLimit,
         p_offset:       offset
-      });
+      };
+      let { data: rpcRes, error: rpcErr } = await supabaseClient.rpc('get_riwayat_transaksi', rpcParams);
+      if (!rpcErr && typeof rpcRes === 'string') {
+        try { rpcRes = JSON.parse(rpcRes); } catch (_) {}
+      }
 
       if (rpcErr) {
         const msg = String(rpcErr.message || '');
