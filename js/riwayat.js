@@ -650,7 +650,12 @@ async function fetchTransactions(options = {}) {
         _riwayatState.serverSumKeluar  = Number(rpcRes.sum_keluar ?? 0);
       }
       const rows = Array.isArray(rpcRes?.rows) ? rpcRes.rows : [];
-      if (rows.length === 0) break;
+      if (rows.length === 0) {
+        if (offset === 0) {
+          console.warn('[riwayat] RPC 0 rows:', { rpcParams, total_count: rpcRes?.total_count, has_more: rpcRes?.has_more });
+        }
+        break;
+      }
 
       collected = collected.concat(rows);
       offset += rows.length;
