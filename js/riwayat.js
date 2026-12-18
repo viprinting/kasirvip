@@ -905,7 +905,8 @@ async function setFilter(keyOrPatch, value = undefined, options = {}) {
     prevEnd !== _riwayatState.dateEnd
   );
 
-  if (options.forceFetch || (dateChanged && !_isRangeCoveredByCache(_riwayatState.period, _riwayatState.dateStart, _riwayatState.dateEnd))) {
+  const mustFetchAll = (_riwayatState.period === 'semua' && prevPeriod !== 'semua');
+  if (options.forceFetch || mustFetchAll || (dateChanged && !_isRangeCoveredByCache(_riwayatState.period, _riwayatState.dateStart, _riwayatState.dateEnd))) {
     await fetchTransactions({ showLoading: true, force: Boolean(options.forceFetch) });
     return;
   }
@@ -1125,8 +1126,9 @@ function applyQuickDatePreset(preset) {
     nextEnd = r.end;
     nextMonthKey = r.monthKey;
   } else if (preset === 'semua') {
-    nextStart = '';
-    nextEnd = '';
+    nextStart = null;
+    nextEnd = null;
+    nextMonthKey = null;
   }
 
   closeDateModal();
@@ -1135,7 +1137,7 @@ function applyQuickDatePreset(preset) {
     monthKey: nextMonthKey,
     dateStart: nextStart,
     dateEnd: nextEnd
-  });
+  }, undefined, { forceFetch: preset === 'semua' });
 }
 
 function applyCustomDateRange() {
