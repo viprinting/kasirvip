@@ -665,7 +665,7 @@ function renderPelangganAdminView(containerId = 'menu-container', filterQuery = 
           `    <p class="text-sm font-bold text-slate-800 truncate">${escapeHtml(p.nama)}</p>`,
           `    <p class="text-[11px] font-medium text-slate-400 mt-0.5">${p.is_toko ? 'Kode Toko: <span class="font-mono text-amber-700 font-bold">' + escapeHtml(p.kode_toko || '-') + '</span>' : 'Pelanggan Umum'}</p>`,
           '  </div>',
-          `  <button type="button" onclick="toggleStatusToko(${JSON.stringify(p.id)}).then(() => renderPelangganAdminView('${escapeAttr(containerId)}', document.getElementById('search-pelanggan-inline')?.value || '', '${escapeAttr(filterMode)}'))" class="px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all active:scale-95 shrink-0 ${toggleClasses}">`,
+          `  <button type="button" onclick="toggleStatusToko(${String(JSON.stringify(p.id ?? '')).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}).then(() => renderPelangganAdminView('${escapeAttr(containerId)}', document.getElementById('search-pelanggan-inline')?.value || '', '${escapeAttr(filterMode)}'))" class="px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all active:scale-95 shrink-0 ${toggleClasses}">`,
           `    ${p.is_toko ? 'TOKO Aktif' : 'Jadikan TOKO'}`,
           '  </button>',
           '</div>'
