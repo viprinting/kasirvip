@@ -644,6 +644,11 @@ async function fetchTransactions(options = {}) {
       }
 
       usedRpc = true;
+      if (offset === 0 && rpcRes && typeof rpcRes === 'object') {
+        _riwayatState.serverTotalCount = Number(rpcRes.total_count ?? 0);
+        _riwayatState.serverSumMasuk   = Number(rpcRes.sum_masuk ?? 0);
+        _riwayatState.serverSumKeluar  = Number(rpcRes.sum_keluar ?? 0);
+      }
       const rows = Array.isArray(rpcRes?.rows) ? rpcRes.rows : [];
       if (rows.length === 0) break;
 
