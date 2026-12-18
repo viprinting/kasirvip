@@ -723,6 +723,7 @@ async function fetchTransactions(options = {}) {
     _riwayatState.cacheStartIso = isoRange.startIso;
     _riwayatState.cacheEndIso = isoRange.endIso;
     _riwayatState.lastFetchedAt = Date.now();
+    _riwayatState.hasMoreServer = Boolean(truncatedByGuard || ((Number(_riwayatState.serverTotalCount) || 0) > collected.length));
 
     // Sinkronkan alias global agar modul lain (ekspor Excel, nota, dashboard) dapat memakai
     window.allTransactions = collected;
@@ -2025,3 +2026,67 @@ window.openTrxDetailModalByIdx = openTrxDetailModalByIdx;
 window.openTrxRevisiModal = openTrxRevisiModal;
 window.submitTrxRevisi = submitTrxRevisi;
 window.deleteTransactionSoft = deleteTransactionSoft;
+// ============================================================================
+// MUAT BATCH LANJUTAN (>5000 BARIS) VIA RPC get_riwayat_transaksi
+// ============================================================================
+async function loadMoreRiwayatTransactions(batchSize = 200) {
+  if (!supabaseClient || _riwayatState.isFetching) return [];
+  const currentRows = Array.isArray(_riwayatState.allRows) ? _riwayatState.allRows : [];
+  const offset = currentRows.length;
+  const limit = Math.max(50, Math.min(200, Number(batchSize) || 200));
+
+  const useAllRange = (_riwayatState.period === 'semua');
+  const isoRange = useAllRange
+    ? { startIso: null, endIso: null }
+    : _buildIsoRangeFromDateKeys(_riwayatState.dateStart, _riwayatState.dateEnd);
+
+  const isAdmin = (typeof _isRiwayatAdmin === 'function') ? _isRiwayatAdmin() : false;
+  const shopObj = (typeof _getRiwayatShopObj === 'function') ? _getRiwayatShopObj() : null;
+  const rawToko = String(_riwayatState.tokoKode ?? (!isAdmin ? (shopObj?.kode || '') : '')).trim().toLowerCase();
+  const pToko = (!rawToko || rawToko === 'semua' || rawToko === 'all' || isAdmin) ? null : rawToko;
+
+  const selCats = Array.isArray(_riwayatState.categories) ? _riwayatState.categories.filter(Boolean) : [];
+  const selMethods = Array.isArray(_riwayatState.methods) ? _riwayatState.methods.filter(Boolean) : [];
+
+  _riwayatState.isFetching = true;
+  try {
+    if (typeof showLoading === 'function') showLoading('Memuat batch transaksi berikutnya...');
+    const { data: rpcRes, error } = await supabaseClient.rpc('get_riwayat_transaksi', {
+      p_start:        isoRange.startIso,
+      p_end:          isoRange.endIso,
+      p_kategori:     selCats.length === 1 ? String(selCats[0]).trim() : null,
+      p_metode:       selMethods.length === 1 ? String(selMethods[0]).trim() : null,
+      p_search:       String(_riwayatState.search || '').trim() || null,
+      p_toko_kode:    pToko,
+      p_show_deleted: Boolean(_riwayatState.showDeleted),
+      p_only_revisi:  Boolean(_riwayatState.onlyRevisi),
+      p_limit:        limit,
+      p_offset:       offset
+    });
+    if (error) {
+      if (typeof toast === 'function') toast('error', `Gagal memuat batch lanjutan: ${error.message}`);
+      return [];
+    }
+    const payload = (rpcRes && typeof rpcRes === 'string') ? JSON.parse(rpcRes) : (rpcRes || {});
+    const nextRows = Array.isArray(payload.rows) ? payload.rows : [];
+    if (nextRows.length > 0) {
+      const merged = currentRows.concat(nextRows);
+      _riwayatState.allRows = merged;
+      window.allTransactions = merged;
+      window.riwayatData = merged;
+      if (typeof _rw2GetPiutangCache === 'function') {
+        const pCache = _rw2GetPiutangCache();
+        for (const r of nextRows) {
+          if (r && r.id && Object.prototype.hasOwnProperty.call(r, '_piutang')) {
+            pCache.set(String(r.id), r._piutang || null);
+          }
+        }
+      }
+      _applyFiltersAndRender();
+    }
+    return nextRows;
+  } finally {
+    _riwayatState.isFetching = false;
+    if (typeof hideLoading === 'function') hideLoading();
+  }
+}
