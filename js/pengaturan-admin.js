@@ -77,7 +77,7 @@ async function _cfgLoadAll() {
     if (!metRes.error && Array.isArray(metRes.data)) _cfgState.metodeRows = metRes.data;
     if (!setRes.error && Array.isArray(setRes.data)) {
       const map = {};
-      setRes.data.forEach((r) => { if (r && r.key) map[r.key] = r.value; });
+      setRes.data.forEach((r) => { if (r && r.key) map[r.key] = (r.value_json !== undefined ? r.value_json : r.value); });
       _cfgState.settingsMap = map;
     }
   } catch (err) {
@@ -384,19 +384,19 @@ async function _cfgSaveGlobal() {
   };
   const nowIso = new Date().toISOString();
   const entries = [
-    { key: 'app_title', value: String(document.getElementById('sg-title')?.value || '').trim(), updated_at: nowIso },
-    { key: 'app_version', value: String(document.getElementById('sg-version')?.value || '1.0.0').trim(), updated_at: nowIso },
-    { key: 'logo_url', value: String(document.getElementById('sg-logo')?.value || '').trim(), updated_at: nowIso },
-    { key: 'panduan_pdf_url', value: String(document.getElementById('sg-panduan')?.value || '').trim(), updated_at: nowIso },
-    { key: 'creator_label', value: String(document.getElementById('sg-creator')?.value || '').trim(), updated_at: nowIso },
-    { key: 'apps_script_url', value: String(document.getElementById('sg-apps-script')?.value || '').trim(), updated_at: nowIso },
-    { key: 'max_shops', value: parseInt(document.getElementById('sg-max-toko')?.value || '10', 10) || 10, updated_at: nowIso },
-    { key: 'fallback_shop_kode', value: String(document.getElementById('sg-fallback-kode')?.value || '').trim().toUpperCase(), updated_at: nowIso },
-    { key: 'hidden_keywords_non_admin', value: String(document.getElementById('sg-hidden-kw')?.value || '').split(',').map((s) => s.trim()).filter(Boolean), updated_at: nowIso },
-    { key: 'special_single_items', value: String(document.getElementById('sg-special-items')?.value || '').split(',').map((s) => s.trim()).filter(Boolean), updated_at: nowIso },
-    { key: 'nota_config', value: parseMaybeJson(document.getElementById('sg-nota-cfg')?.value, {}), updated_at: nowIso },
-    { key: 'excel_config', value: parseMaybeJson(document.getElementById('sg-excel-cfg')?.value, {}), updated_at: nowIso },
-    { key: 'enable_admin_shortcut', value: Boolean(document.getElementById('sg-shortcut')?.checked), updated_at: nowIso }
+    { key: 'app_title', value_json: String(document.getElementById('sg-title')?.value || '').trim(), updated_at: nowIso },
+    { key: 'app_version', value_json: String(document.getElementById('sg-version')?.value || '1.0.0').trim(), updated_at: nowIso },
+    { key: 'logo_url', value_json: String(document.getElementById('sg-logo')?.value || '').trim(), updated_at: nowIso },
+    { key: 'panduan_pdf_url', value_json: String(document.getElementById('sg-panduan')?.value || '').trim(), updated_at: nowIso },
+    { key: 'creator_label', value_json: String(document.getElementById('sg-creator')?.value || '').trim(), updated_at: nowIso },
+    { key: 'apps_script_url', value_json: String(document.getElementById('sg-apps-script')?.value || '').trim(), updated_at: nowIso },
+    { key: 'max_shops', value_json: parseInt(document.getElementById('sg-max-toko')?.value || '10', 10) || 10, updated_at: nowIso },
+    { key: 'fallback_shop_kode', value_json: String(document.getElementById('sg-fallback-kode')?.value || '').trim().toUpperCase(), updated_at: nowIso },
+    { key: 'hidden_keywords_non_admin', value_json: String(document.getElementById('sg-hidden-kw')?.value || '').split(',').map((s) => s.trim()).filter(Boolean), updated_at: nowIso },
+    { key: 'special_single_items', value_json: String(document.getElementById('sg-special-items')?.value || '').split(',').map((s) => s.trim()).filter(Boolean), updated_at: nowIso },
+    { key: 'nota_config', value_json: parseMaybeJson(document.getElementById('sg-nota-cfg')?.value, {}), updated_at: nowIso },
+    { key: 'excel_config', value_json: parseMaybeJson(document.getElementById('sg-excel-cfg')?.value, {}), updated_at: nowIso },
+    { key: 'enable_admin_shortcut', value_json: Boolean(document.getElementById('sg-shortcut')?.checked), updated_at: nowIso }
   ];
 
   _cfgState.isSaving = true;
@@ -424,7 +424,7 @@ async function _cfgSaveAdminPassword() {
   const hash = await _cfgSha256(p1);
   const { error } = await supabaseClient
     .from('app_settings')
-    .upsert({ key: 'admin_password_hash', value: hash, updated_at: new Date().toISOString() }, { onConflict: 'key' });
+    .upsert({ key: 'admin_password_hash', value_json: hash, updated_at: new Date().toISOString() }, { onConflict: 'key' });
   if (error) { _cfgToast('error', error.message); return; }
   document.getElementById('sg-pw-baru').value = '';
   document.getElementById('sg-pw-konf').value = '';

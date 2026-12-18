@@ -633,7 +633,7 @@ async function paksaUpdateSemuaPerangkat() {
   try {
     const { error } = await supabaseClient
       .from('app_settings')
-      .upsert({ key: 'app_version', value: nextBuild, updated_at: new Date().toISOString() }, { onConflict: 'key' });
+      .upsert({ key: 'app_version', value_json: nextBuild, updated_at: new Date().toISOString() }, { onConflict: 'key' });
     if (error) throw error;
     _admToast('success', `Versi diperbarui ke ${nextBuild}. Perangkat lain akan menyegarkan otomatis.`);
     if (typeof window.loadAppSettings === 'function') await window.loadAppSettings({ force: true });

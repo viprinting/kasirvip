@@ -11,7 +11,7 @@ const _RIWAYAT_TOOLTIP_KEY = 'kasir_modern_riwayat_cat_tooltip_dismissed';
 
 const _riwayatState = {
   viewMode: 'normal',        // 'normal' | 'ringkasan' | 'omset' | 'rincian' | 'rekapan'
-  period: 'bulan_ini',       // 'hari_ini' | 'kemarin' | '7_hari' | 'bulan_ini' | 'bulan_lalu' | 'semua' | 'kustom'
+  period: 'hari_ini',       // 'hari_ini' | 'kemarin' | '7_hari' | 'bulan_ini' | 'bulan_lalu' | 'semua' | 'kustom'
   monthKey: '',              // 'YYYY-MM'
   dateStart: '',             // 'YYYY-MM-DD'
   dateEnd: '',               // 'YYYY-MM-DD'
@@ -155,11 +155,10 @@ function _formatWaktuRiwayat(isoStr) {
 function _ensureDefaultPeriodInitialized() {
   if (_riwayatState.monthKey && _riwayatState.dateStart && _riwayatState.dateEnd) return;
   const today = _getTodayDateKey();
-  const range = _getMonthRangeKeys(today.slice(0, 7));
-  _riwayatState.period = 'bulan_ini';
-  _riwayatState.monthKey = range.monthKey;
-  _riwayatState.dateStart = range.start;
-  _riwayatState.dateEnd = range.end;
+  _riwayatState.period = 'hari_ini';
+  _riwayatState.monthKey = today.slice(0, 7);
+  _riwayatState.dateStart = today;
+  _riwayatState.dateEnd = today;
 }
 
 function _getRingkasTitle() {
@@ -1188,3 +1187,418 @@ function resetAdvancedFilter() {
 }
 
 // === [END_PART_6A] ===
+
+// ============================================================================
+// Bagian 2/2 (Part 6B): renderRiwayat(), KPI Strip, 5 Mode Tampilan,
+// Paginasi, Modal Detail, Nota JPG, Revisi & Soft Delete Admin.
+// ============================================================================
+function _rw2Esc(v) {
+  if (typeof escapeHtml === 'function') return escapeHtml(v);
+  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function _rw2Rp(v, prefix = true) {
+  if (typeof formatRupiah === 'function') return formatRupiah(v, prefix);
+  const n = Math.round(Number(v || 0));
+  return (prefix ? 'Rp ' : '') + n.toLocaleString('id-ID');
+}
+function _rw2IsDeleted(row) {
+  return String(row?.kategori || '').trim().toUpperCase() === 'DIHAPUS';
+}
+function _rw2IsTransfer(row) {
+  const kat = String(row?.kategori || '').toUpperCase();
+  const tp = String(row?.tipe || '').toUpperCase();
+  return kat.includes('TRANSFER') || kat.includes('PINDAH') || tp === 'TRANSFER';
+}
+function _rw2RowIdxById(idOrRow) {
+  const rows = _riwayatState.filteredRows || [];
+  if (idOrRow && typeof idOrRow === 'object') return rows.indexOf(idOrRow);
+  return rows.findIndex((r) => String(r?.id ?? '') === String(idOrRow ?? ''));
+}
+
+function _rw2RenderKpiStrip(rows) {
+  const el = document.getElementById('riwayat-kpi-strip');
+  if (!el) return;
+
+  let totalMasuk = 0;
+  let totalKeluar = 0;
+  let activeCount = 0;
+  let revisiCount = 0;
+
+  rows.forEach((r) => {
+    if (_rw2IsDeleted(r)) return;
+    if (_hasPendingRevisi(r)) revisiCount++;
+    if (_rw2IsTransfer(r)) return;
+    activeCount++;
+    totalMasuk += Number(r.masuk || 0);
+    totalKeluar += Number(r.keluar || 0);
+  });
+
+  const net = totalMasuk - totalKeluar;
+  const card = (label, val, sub, cls) => [
+    '<div class="modern-card p-3 sm:p-4">',
+    `  <p class="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">${_rw2Esc(label)}</p>`,
+    `  <p class="text-sm sm:text-base font-black font-mono tabular-nums mt-1 ${cls}">${_rw2Esc(val)}</p>`,
+    sub ? `  <p class="text-[10px] text-slate-500 mt-0.5 truncate">${_rw2Esc(sub)}</p>` : '',
+    '</div>'
+  ].join('\n');
+
+  el.innerHTML = [
+    card('Pemasukan', _rw2Rp(totalMasuk), 'Tanpa transfer & hapus', 'text-emerald-600'),
+    card('Pengeluaran', _rw2Rp(totalKeluar), 'Tanpa transfer & hapus', 'text-rose-600'),
+    card('Arus Bersih', _rw2Rp(net), net >= 0 ? 'Surplus periode ini' : 'Defisit periode ini', net >= 0 ? 'text-blue-600' : 'text-rose-600'),
+    card('Transaksi Aktif', `${activeCount} trx`, revisiCount > 0 ? `${revisiCount} perlu revisi` : `${rows.length} baris tampil`, 'text-slate-800')
+  ].join('\n');
+}
+
+function _rw2RenderEmpty(listEl, pagEl) {
+  if (pagEl) pagEl.innerHTML = '';
+  const periodLabel = typeof _getPeriodChipLabel === 'function' ? _getPeriodChipLabel() : 'periode ini';
+  listEl.innerHTML = [
+    '<div class="modern-card p-8 sm:p-10 text-center space-y-3">',
+    '  <div class="w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto"><i data-lucide="inbox" class="w-6 h-6"></i></div>',
+    `  <div><p class="text-sm font-black text-slate-700">Belum ada transaksi</p><p class="text-xs text-slate-500 mt-0.5">Tidak ditemukan data pada filter <b>${_rw2Esc(periodLabel)}</b>.</p></div>`,
+    '  <div class="flex flex-wrap justify-center gap-2 pt-1">',
+    '    <button type="button" onclick="applyQuickDatePreset(\'bulan_ini\')" class="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold">Lihat Bulan Ini</button>',
+    '    <button type="button" onclick="applyQuickDatePreset(\'semua\')" class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold">Tampilkan Semua</button>',
+    '  </div>',
+    '</div>'
+  ].join('\n');
+  if (typeof refreshIcons === 'function') refreshIcons(listEl);
+}
+
+function _rw2RenderPagination(pagEl, totalRows) {
+  if (!pagEl) return;
+  const pageSize = Math.max(10, Number(_riwayatState.pageSize || 30));
+  const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
+  if (totalPages <= 1) { pagEl.innerHTML = ''; return; }
+  const cur = Math.min(Math.max(1, _riwayatState.page), totalPages);
+  pagEl.innerHTML = [
+    '<div class="flex items-center justify-between gap-2 modern-card p-3">',
+    `  <button type="button" onclick="setRiwayatPage(${cur - 1})" ${cur <= 1 ? 'disabled' : ''} class="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold disabled:opacity-40">Sebelumnya</button>`,
+    `  <span class="text-xs font-bold text-slate-600">Halaman ${cur} / ${totalPages} (${totalRows} data)</span>`,
+    `  <button type="button" onclick="setRiwayatPage(${cur + 1})" ${cur >= totalPages ? 'disabled' : ''} class="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold disabled:opacity-40">Berikutnya</button>`,
+    '</div>'
+  ].join('\n');
+}
+
+function _rw2RenderNormalOrRincian(listEl, pagEl, rows, detailed) {
+  const pageSize = Math.max(10, Number(_riwayatState.pageSize || 30));
+  const start = (Math.max(1, _riwayatState.page) - 1) * pageSize;
+  const slice = rows.slice(start, start + pageSize);
+
+  listEl.innerHTML = slice.map((r, offset) => {
+    const idx = start + offset;
+    const isDel = _rw2IsDeleted(r);
+    const isTrf = _rw2IsTransfer(r);
+    const isRev = _hasPendingRevisi(r);
+    const pel = _getTrxPelanggan(r) || r.subjek || r.nama_pelanggan || '-';
+    const masuk = Number(r.masuk || 0);
+    const keluar = Number(r.keluar || 0);
+    const isIn = masuk >= keluar && masuk > 0;
+    const amtVal = isIn ? masuk : (keluar > 0 ? keluar : masuk);
+    const methodLabel = _getDisplayMethodLabel(r.metode, true) || r.metode || '-';
+    const items = _parseTrxDetailItems(r);
+    const detailObj = _parseTrxDetailJson(r) || {};
+    const sisa = Number(detailObj.sisa || 0);
+    const branch = _isRiwayatAdmin() ? _getTrxBranchKode(r) : '';
+
+    let itemsHtml = '';
+    if (detailed && items.length > 0) {
+      itemsHtml = '<div class="mt-2 pt-2 border-t border-slate-100 space-y-1">' +
+        items.map((it) => {
+          const nm = it.nama || it.nama_barang || '-';
+          const q = Number(it.qty || 1);
+          const h = Number(it.harga || it.harga_satuan || 0);
+          const sub = Number(it.subtotal ?? (q * h));
+          return `<div class="flex justify-between gap-2 text-[11px] text-slate-600"><span class="truncate">${_rw2Esc(nm)} <span class="text-slate-400">x${q}</span></span><span class="font-mono font-bold shrink-0">${_rw2Esc(_rw2Rp(sub, false))}</span></div>`;
+        }).join('') +
+        '</div>';
+    } else if (items.length > 0) {
+      const preview = items.slice(0, 2).map((it) => it.nama || it.nama_barang || '').filter(Boolean).join(', ');
+      if (preview) itemsHtml = `<p class="text-[11px] text-slate-500 truncate mt-1">${_rw2Esc(preview)}${items.length > 2 ? ` +${items.length - 2} item` : ''}</p>`;
+    }
+
+    const badges = [
+      r.kategori ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${isDel ? 'bg-rose-100 text-rose-700' : (isTrf ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-600')}">${_rw2Esc(r.kategori)}</span>` : '',
+      branch ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-50 text-blue-700 uppercase">${_rw2Esc(branch)}</span>` : '',
+      isRev ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-800">REVISI</span>' : '',
+      sisa > 0 ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-orange-100 text-orange-700">Sisa ${_rw2Esc(_rw2Rp(sisa, false))}</span>` : ''
+    ].filter(Boolean).join('');
+
+    return [
+      `<div class="modern-card p-3.5 sm:p-4 ${isDel ? 'opacity-60' : ''}">`,
+      '  <div class="flex items-start justify-between gap-3">',
+      '    <div class="min-w-0 flex-1">',
+      `      <div class="flex flex-wrap items-center gap-1.5"><span class="text-xs sm:text-sm font-black text-slate-800 ${isDel ? 'line-through' : ''} truncate">${_rw2Esc(pel)}</span>${badges}</div>`,
+      `      <p class="text-[10px] sm:text-[11px] text-slate-400 mt-0.5 font-mono">${_rw2Esc(_formatWaktuRiwayat(r.waktu))} • ${_rw2Esc(methodLabel)}${r.id ? ' • #' + _rw2Esc(String(r.id).slice(-8)) : ''}</p>`,
+      r.keterangan ? `<p class="text-[11px] text-slate-600 mt-1 break-words">${_rw2Esc(r.keterangan)}</p>` : '',
+      itemsHtml,
+      r.catatan_revisi ? `<p class="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 mt-1.5">Revisi: ${_rw2Esc(r.catatan_revisi)}</p>` : '',
+      '    </div>',
+      '    <div class="text-right shrink-0">',
+      `      <p class="text-xs sm:text-sm font-black font-mono tabular-nums ${isDel ? 'text-slate-400 line-through' : (isTrf ? 'text-indigo-600' : (isIn ? 'text-emerald-600' : 'text-rose-600'))}">${isTrf ? '' : (isIn ? '+' : '-')}${_rw2Esc(_rw2Rp(amtVal))}</p>`,
+      '      <div class="flex justify-end gap-1 mt-2">',
+      `        <button type="button" onclick="openTrxDetailModalByIdx(${idx})" class="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] font-bold">Detail</button>`,
+      `        <button type="button" onclick="if(typeof shareNotaJPG==='function') shareNotaJPG(_riwayatState.filteredRows[${idx}])" class="px-2 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-[10px] font-bold">Nota</button>`,
+      `        <button type="button" onclick="copyTrxText(${idx})" class="px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[10px] font-bold">Salin</button>`,
+      '      </div>',
+      '    </div>',
+      '  </div>',
+      '</div>'
+    ].join('\n');
+  }).join('\n');
+
+  _rw2RenderPagination(pagEl, rows.length);
+  if (typeof refreshIcons === 'function') refreshIcons(listEl);
+}
+
+function _rw2RenderRingkasan(listEl, pagEl, rows) {
+  if (pagEl) pagEl.innerHTML = '';
+  const map = new Map();
+  rows.forEach((r) => {
+    if (_rw2IsDeleted(r)) return;
+    const kat = String(r.kategori || 'LAINNYA').trim().toUpperCase();
+    const cur = map.get(kat) || { kat, count: 0, masuk: 0, keluar: 0 };
+    cur.count++;
+    cur.masuk += Number(r.masuk || 0);
+    cur.keluar += Number(r.keluar || 0);
+    map.set(kat, cur);
+  });
+  const list = Array.from(map.values()).sort((a, b) => Math.max(b.masuk, b.keluar) - Math.max(a.masuk, a.keluar));
+  if (!list.length) { _rw2RenderEmpty(listEl, pagEl); return; }
+
+  listEl.innerHTML = '<div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">' + list.map((g, i) => {
+    const net = g.masuk - g.keluar;
+    return [
+      `<button type="button" data-kat-idx="${i}" onclick="filterByCategoryFromSummary(this.getAttribute('data-kat'))" data-kat="${escapeAttr(g.kat)}" class="modern-card p-4 text-left hover:border-blue-300 transition-all space-y-1.5">`,
+      `  <div class="flex items-center justify-between gap-2"><span class="text-xs font-black text-slate-800">${_rw2Esc(g.kat)}</span><span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[10px] font-bold">${g.count} trx</span></div>`,
+      '  <div class="grid grid-cols-3 gap-2 text-[11px] font-mono tabular-nums">',
+      `    <div><p class="text-[9px] font-sans uppercase text-slate-400 font-bold">Masuk</p><p class="text-emerald-600 font-bold">${_rw2Esc(_rw2Rp(g.masuk, false))}</p></div>`,
+      `    <div><p class="text-[9px] font-sans uppercase text-slate-400 font-bold">Keluar</p><p class="text-rose-600 font-bold">${_rw2Esc(_rw2Rp(g.keluar, false))}</p></div>`,
+      `    <div class="text-right"><p class="text-[9px] font-sans uppercase text-slate-400 font-bold">Bersih</p><p class="font-black ${net >= 0 ? 'text-blue-600' : 'text-rose-600'}">${_rw2Esc(_rw2Rp(net, false))}</p></div>`,
+      '  </div>',
+      '</button>'
+    ].join('\n');
+  }).join('\n') + '</div>';
+}
+
+function _rw2RenderOmset(listEl, pagEl, rows) {
+  if (pagEl) pagEl.innerHTML = '';
+  const byDay = new Map();
+  const byMethod = new Map();
+  let omsetMasuk = 0;
+  let bebanKeluar = 0;
+
+  rows.forEach((r) => {
+    if (_rw2IsDeleted(r) || _rw2IsTransfer(r)) return;
+    const dk = _toLocalDateKey(r.waktu) || 'Tanpa Tanggal';
+    const masuk = Number(r.masuk || 0);
+    const keluar = Number(r.keluar || 0);
+    omsetMasuk += masuk;
+    bebanKeluar += keluar;
+
+    const dObj = byDay.get(dk) || { dk, count: 0, masuk: 0, keluar: 0 };
+    dObj.count++; dObj.masuk += masuk; dObj.keluar += keluar;
+    byDay.set(dk, dObj);
+
+    const met = _getDisplayMethodLabel(r.metode, false) || r.metode || 'Lainnya';
+    const mObj = byMethod.get(met) || { met, count: 0, masuk: 0, keluar: 0 };
+    mObj.count++; mObj.masuk += masuk; mObj.keluar += keluar;
+    byMethod.set(met, mObj);
+  });
+
+  const days = Array.from(byDay.values()).sort((a, b) => b.dk.localeCompare(a.dk));
+  const methods = Array.from(byMethod.values()).sort((a, b) => b.masuk - a.masuk);
+
+  const methodRows = methods.map((m) =>
+    `<div class="flex items-center justify-between gap-2 py-2 border-b border-slate-100 last:border-0 text-xs"><span class="font-bold text-slate-700">${_rw2Esc(m.met)} <span class="text-[10px] text-slate-400">(${m.count})</span></span><div class="font-mono tabular-nums text-right"><span class="text-emerald-600 font-bold">+${_rw2Esc(_rw2Rp(m.masuk, false))}</span>${m.keluar > 0 ? ` <span class="text-rose-500 text-[10px]">-${_rw2Esc(_rw2Rp(m.keluar, false))}</span>` : ''}</div></div>`
+  ).join('');
+
+  const dayRows = days.map((d) =>
+    `<div class="flex items-center justify-between gap-2 py-2 border-b border-slate-100 last:border-0 text-xs"><span class="font-bold text-slate-700">${_rw2Esc(typeof _formatShortDateLabel === 'function' ? _formatShortDateLabel(d.dk) : d.dk)} <span class="text-[10px] text-slate-400">(${d.count})</span></span><div class="font-mono tabular-nums text-right"><span class="text-emerald-600 font-bold">+${_rw2Esc(_rw2Rp(d.masuk, false))}</span> <span class="text-rose-600 font-bold">-${_rw2Esc(_rw2Rp(d.keluar, false))}</span></div></div>`
+  ).join('');
+
+  listEl.innerHTML = [
+    '<div class="grid grid-cols-1 lg:grid-cols-2 gap-3">',
+    '  <div class="modern-card p-4 space-y-2">',
+    `    <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-500">Omset Per Metode (${_rw2Esc(_rw2Rp(omsetMasuk - bebanKeluar))} bersih)</h3>`,
+    methodRows || '<p class="text-xs text-slate-400">Belum ada data.</p>',
+    '  </div>',
+    '  <div class="modern-card p-4 space-y-2">',
+    '    <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-500">Omset Harian (Tanpa Transfer)</h3>',
+    dayRows || '<p class="text-xs text-slate-400">Belum ada data.</p>',
+    '  </div>',
+    '</div>'
+  ].join('\n');
+}
+
+function _rw2RenderRekapanFallback(listEl, pagEl, rows) {
+  if (pagEl) pagEl.innerHTML = '';
+  const itemMap = new Map();
+  rows.forEach((r) => {
+    if (_rw2IsDeleted(r) || _rw2IsTransfer(r)) return;
+    _parseTrxDetailItems(r).forEach((it) => {
+      const nm = String(it.nama || it.nama_barang || 'ITEM').trim().toUpperCase();
+      const q = Number(it.qty || 1);
+      const sub = Number(it.subtotal ?? (q * Number(it.harga || it.harga_satuan || 0)));
+      const cur = itemMap.get(nm) || { nm, qty: 0, total: 0 };
+      cur.qty += q; cur.total += sub;
+      itemMap.set(nm, cur);
+    });
+  });
+  const list = Array.from(itemMap.values()).sort((a, b) => b.total - a.total);
+  if (!list.length) { _rw2RenderEmpty(listEl, pagEl); return; }
+  listEl.innerHTML = '<div class="modern-card p-4 overflow-x-auto"><table class="w-full text-xs"><thead><tr class="text-left text-[10px] uppercase text-slate-400 border-b"><th class="pb-2">Nama Barang</th><th class="pb-2 text-right">Qty</th><th class="pb-2 text-right">Total</th></tr></thead><tbody>' +
+    list.map((it) => `<tr class="border-b border-slate-100 last:border-0"><td class="py-2 font-bold text-slate-700">${_rw2Esc(it.nm)}</td><td class="py-2 text-right font-mono">${it.qty}</td><td class="py-2 text-right font-mono font-black text-blue-600">${_rw2Esc(_rw2Rp(it.total))}</td></tr>`).join('') +
+    '</tbody></table></div>';
+}
+
+function renderRiwayat() {
+  const listEl = document.getElementById('riwayat-list-container');
+  const pagEl = document.getElementById('riwayat-pagination-container');
+  if (!listEl) return;
+
+  const rows = Array.isArray(_riwayatState.filteredRows) ? _riwayatState.filteredRows : [];
+  _rw2RenderKpiStrip(rows);
+
+  if (!rows.length) {
+    _rw2RenderEmpty(listEl, pagEl);
+    return;
+  }
+
+  const mode = _riwayatState.viewMode || 'normal';
+  if (mode === 'ringkasan') {
+    _rw2RenderRingkasan(listEl, pagEl, rows);
+  } else if (mode === 'omset') {
+    _rw2RenderOmset(listEl, pagEl, rows);
+  } else if (mode === 'rekapan') {
+    if (pagEl) pagEl.innerHTML = '';
+    if (typeof window.renderRekapanPenjualan === 'function') {
+      try {
+        window.renderRekapanPenjualan(listEl, rows);
+      } catch (err) {
+        console.warn('[riwayat] renderRekapanPenjualan error:', err);
+        _rw2RenderRekapanFallback(listEl, pagEl, rows);
+      }
+    } else {
+      _rw2RenderRekapanFallback(listEl, pagEl, rows);
+    }
+  } else if (mode === 'rincian') {
+    _rw2RenderNormalOrRincian(listEl, pagEl, rows, true);
+  } else {
+    _rw2RenderNormalOrRincian(listEl, pagEl, rows, false);
+  }
+}
+
+function setRiwayatPage(pageNum) {
+  const pageSize = Math.max(10, Number(_riwayatState.pageSize || 30));
+  const totalPages = Math.max(1, Math.ceil((_riwayatState.filteredRows || []).length / pageSize));
+  _riwayatState.page = Math.min(Math.max(1, Number(pageNum || 1)), totalPages);
+  renderRiwayat();
+  const listEl = document.getElementById('riwayat-list-container');
+  if (listEl) listEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function copyTrxText(idx) {
+  const r = (_riwayatState.filteredRows || [])[idx];
+  if (!r) return;
+  const pel = _getTrxPelanggan(r) || '-';
+  const items = _parseTrxDetailItems(r).map((it) => `- ${it.nama || it.nama_barang || '-'} x${it.qty || 1}: ${_rw2Rp(it.subtotal ?? (Number(it.qty || 1) * Number(it.harga || 0)))}`).join('\n');
+  const amt = Number(r.masuk || 0) > 0 ? _rw2Rp(r.masuk) : _rw2Rp(r.keluar || 0);
+  const txt = [`*${pel}*`, _formatWaktuRiwayat(r.waktu), `Kategori: ${r.kategori || '-'}`, `Metode: ${_getDisplayMethodLabel(r.metode, false) || r.metode || '-'}`, items, `Total: *${amt}*`, r.keterangan ? `Ket: ${r.keterangan}` : ''].filter(Boolean).join('\n');
+  if (typeof clipboard === 'function') clipboard(txt, 'Ringkasan transaksi disalin!');
+}
+
+function openTrxDetailModalByIdx(idx) {
+  const r = (_riwayatState.filteredRows || [])[idx];
+  if (!r) return;
+  const pel = _getTrxPelanggan(r) || '-';
+  const items = _parseTrxDetailItems(r);
+  const detailObj = _parseTrxDetailJson(r) || {};
+  const isDel = _rw2IsDeleted(r);
+  const itemsTable = items.length
+    ? '<div class="border border-slate-200 rounded-xl overflow-hidden"><table class="w-full text-xs"><thead class="bg-slate-50 text-[10px] uppercase text-slate-500"><tr><th class="p-2 text-left">Item</th><th class="p-2 text-right">Qty</th><th class="p-2 text-right">Subtotal</th></tr></thead><tbody>' +
+      items.map((it) => `<tr class="border-t border-slate-100"><td class="p-2 font-bold text-slate-700">${_rw2Esc(it.nama || it.nama_barang || '-')}</td><td class="p-2 text-right font-mono">${Number(it.qty || 1)}</td><td class="p-2 text-right font-mono font-bold">${_rw2Esc(_rw2Rp(it.subtotal ?? (Number(it.qty || 1) * Number(it.harga || 0))))}</td></tr>`).join('') +
+      '</tbody></table></div>'
+    : '<p class="text-xs text-slate-400">Tidak ada rincian item.</p>';
+
+  const html = [
+    '<div class="space-y-3">',
+    `  <div class="flex items-start justify-between gap-2"><div><h3 class="text-base font-black text-slate-800">${_rw2Esc(pel)}</h3><p class="text-[11px] font-mono text-slate-400">${_rw2Esc(_formatWaktuRiwayat(r.waktu))} • ID: ${_rw2Esc(r.id || '-')}</p></div><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${isDel ? 'bg-rose-100 text-rose-700' : 'bg-blue-100 text-blue-700'}">${_rw2Esc(r.kategori || '-')}</span></div>`,
+    `  <div class="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-3 rounded-xl"><div><p class="text-[10px] font-bold uppercase text-slate-400">Masuk</p><p class="font-mono font-black text-emerald-600">${_rw2Esc(_rw2Rp(r.masuk || 0))}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Keluar</p><p class="font-mono font-black text-rose-600">${_rw2Esc(_rw2Rp(r.keluar || 0))}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Metode</p><p class="font-bold text-slate-700">${_rw2Esc(_getDisplayMethodLabel(r.metode, false) || r.metode || '-')}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Sisa / Piutang</p><p class="font-mono font-bold text-amber-600">${_rw2Esc(_rw2Rp(detailObj.sisa || 0))}</p></div></div>`,
+    r.keterangan ? `<p class="text-xs text-slate-600"><b>Keterangan:</b> ${_rw2Esc(r.keterangan)}</p>` : '',
+    r.catatan_revisi ? `<p class="text-xs text-amber-800 bg-amber-50 border border-amber-200 p-2 rounded-lg"><b>Catatan Revisi:</b> ${_rw2Esc(r.catatan_revisi)}</p>` : '',
+    itemsTable,
+    '  <div class="flex flex-wrap gap-2 pt-2">',
+    `    <button type="button" onclick="if(typeof shareNotaJPG==='function') shareNotaJPG(_riwayatState.filteredRows[${idx}])" class="px-3 py-2 rounded-xl bg-blue-600 text-white text-xs font-black">Share Nota JPG</button>`,
+    `    <button type="button" onclick="copyTrxText(${idx})" class="px-3 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold">Salin WA</button>`,
+    `    <button type="button" onclick="openTrxRevisiModal(${idx})" class="px-3 py-2 rounded-xl bg-amber-500 text-white text-xs font-bold">Catat Revisi</button>`,
+    (_isRiwayatAdmin() && !isDel) ? `    <button type="button" onclick="deleteTransactionSoft(${idx})" class="px-3 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold">Hapus</button>` : '',
+    '    <button type="button" onclick="if(typeof closeGeneralModal===\'function\') closeGeneralModal()" class="ml-auto px-3 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold">Tutup</button>',
+    '  </div>',
+    '</div>'
+  ].join('\n');
+
+  if (typeof openGeneralModal === 'function') openGeneralModal(html, { title: 'Detail Transaksi' });
+}
+
+function openTrxDetailModal(idOrRow) {
+  const idx = _rw2RowIdxById(idOrRow);
+  if (idx >= 0) openTrxDetailModalByIdx(idx);
+}
+
+function openTrxRevisiModal(idx) {
+  const r = (_riwayatState.filteredRows || [])[idx];
+  if (!r) return;
+  const html = [
+    '<div class="space-y-3">',
+    `  <h3 class="text-sm font-black text-slate-800">Catat Revisi (#${_rw2Esc(String(r.id || '').slice(-8))})</h3>`,
+    `  <textarea id="rw2-revisi-note" rows="3" class="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-amber-400" placeholder="Jelaskan perubahan yang diperlukan...">${_rw2Esc(r.catatan_revisi || '')}</textarea>`,
+    '  <div class="flex justify-end gap-2">',
+    '    <button type="button" onclick="if(typeof closeGeneralModal===\'function\') closeGeneralModal()" class="px-3.5 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-bold">Batal</button>',
+    `    <button type="button" onclick="submitTrxRevisi(${idx})" class="px-4 py-2 rounded-xl bg-amber-500 text-white text-xs font-black">Simpan Revisi</button>`,
+    '  </div>',
+    '</div>'
+  ].join('\n');
+  if (typeof openGeneralModal === 'function') openGeneralModal(html);
+}
+
+async function submitTrxRevisi(idx) {
+  const r = (_riwayatState.filteredRows || [])[idx];
+  if (!r || !supabaseClient) return;
+  const note = String(document.getElementById('rw2-revisi-note')?.value || '').trim();
+  const { error } = await supabaseClient.from('transaksi').update({ catatan_revisi: note || null }).eq('id', r.id);
+  if (error) { if (typeof toast === 'function') toast('error', error.message); return; }
+  if (typeof closeGeneralModal === 'function') closeGeneralModal();
+  if (typeof toast === 'function') toast('success', 'Catatan revisi disimpan.');
+  await fetchTransactions({ force: true, showLoading: false });
+}
+
+async function deleteTransactionSoft(idx) {
+  const r = (_riwayatState.filteredRows || [])[idx];
+  if (!r || !supabaseClient) return;
+  if (!_isRiwayatAdmin()) { if (typeof toast === 'function') toast('error', 'Hanya Admin yang dapat menghapus transaksi.'); return; }
+  let ok = false;
+  if (window.Swal && typeof window.Swal.fire === 'function') {
+    const res = await window.Swal.fire({ title: 'Hapus transaksi ini?', text: 'Kategori akan diubah menjadi DIHAPUS (soft delete).', icon: 'warning', showCancelButton: true, confirmButtonColor: '#e11d48', confirmButtonText: 'Ya, Hapus', cancelButtonText: 'Batal' });
+    ok = res.isConfirmed;
+  } else {
+    ok = window.confirm('Hapus transaksi ini (kategori -> DIHAPUS)?');
+  }
+  if (!ok) return;
+  const { error } = await supabaseClient.from('transaksi').update({ kategori: 'DIHAPUS' }).eq('id', r.id);
+  if (error) { if (typeof toast === 'function') toast('error', error.message); return; }
+  if (typeof closeGeneralModal === 'function') closeGeneralModal();
+  if (typeof toast === 'function') toast('success', 'Transaksi ditandai DIHAPUS.');
+  if (typeof window.fetchBalances === 'function') window.fetchBalances({ silent: true }).catch(() => {});
+  await fetchTransactions({ force: true, showLoading: false });
+}
+
+window.renderRiwayat = renderRiwayat;
+window.setRiwayatPage = setRiwayatPage;
+window.copyTrxText = copyTrxText;
+window.openTrxDetailModal = openTrxDetailModal;
+window.openTrxDetailModalByIdx = openTrxDetailModalByIdx;
+window.openTrxRevisiModal = openTrxRevisiModal;
+window.submitTrxRevisi = submitTrxRevisi;
+window.deleteTransactionSoft = deleteTransactionSoft;

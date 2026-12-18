@@ -19,7 +19,7 @@ const _rtState = {
   balanceTimer: null,
   configTimer: null,
   balancePromise: null,
-  piutangFallbackMode: false,
+  piutangFallbackMode: true,
   currentTab: 'penjualan',
   isBooted: false
 };
@@ -354,11 +354,11 @@ async function checkAppVersionOnWake(options = {}) {
   try {
     const { data, error } = await supabaseClient
       .from('app_settings')
-      .select('value')
+      .select('value_json')
       .eq('key', 'app_version')
       .maybeSingle();
     if (error || !data) return false;
-    const remoteVer = String(data.value || '').trim();
+    const remoteVer = String(data.value_json ?? '').trim();
     if (!remoteVer) return false;
 
     if (!_rtState.lastVersion) {
