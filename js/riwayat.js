@@ -576,7 +576,8 @@ async function fetchTransactions(options = {}) {
   // Siapkan parameter filter server-side untuk RPC get_riwayat_transaksi
   const isAdmin = (typeof _isRiwayatAdmin === 'function') ? _isRiwayatAdmin() : false;
   const shopObj = (typeof _getRiwayatShopObj === 'function') ? _getRiwayatShopObj() : null;
-  const pToko = (!isAdmin && shopObj && shopObj.kode) ? String(shopObj.kode).trim().toLowerCase() : null;
+  const rawToko = String(_riwayatState.tokoKode ?? (!isAdmin ? (shopObj?.kode || '') : '')).trim().toLowerCase();
+  const pToko = (!rawToko || rawToko === 'semua' || rawToko === 'all' || isAdmin) ? null : rawToko;
 
   const selCats = Array.isArray(_riwayatState.categories) ? _riwayatState.categories.filter(Boolean) : [];
   const pKategori = (selCats.length === 1) ? String(selCats[0]).trim() : null;
