@@ -1502,6 +1502,14 @@ function setRiwayatPage(pageNum) {
   if (listEl) listEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
+function _rw2GetPiutangCache() {
+  if (typeof window === 'undefined') return new Map();
+  if (!(window._rw2PiutangCache instanceof Map)) {
+    window._rw2PiutangCache = new Map();
+  }
+  return window._rw2PiutangCache;
+}
+
 function _rw2ToNum(val) {
   if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
   if (typeof val === 'number') return Number.isFinite(val) ? val : null;
@@ -1553,7 +1561,7 @@ function _rw2FormatWaktu(input) {
 }
 
 function _rw2CalcBilling(row, items = [], detailObj = {}) {
-  const safeDetail = (detailObj && typeof detailObj === 'object') ? detailObj : {};
+  const safeDetail = (detailObj && typeof detailObj === 'object' && !Array.isArray(detailObj)) ? detailObj : {};
   const merged = {
     ...(safeDetail.summary && typeof safeDetail.summary === 'object' ? safeDetail.summary : {}),
     ...(safeDetail.ringkasan && typeof safeDetail.ringkasan === 'object' ? safeDetail.ringkasan : {}),
@@ -1573,6 +1581,13 @@ function _rw2CalcBilling(row, items = [], detailObj = {}) {
     return null;
   };
 
+  const isPenjualan = String(row?.kategori || '').trim().toLowerCase() === 'penjualan';
+  const cache = _rw2GetPiutangCache();
+  const cachedPiutang = (row && row._piutang !== undefined)
+    ? row._piutang
+    : ((row?.id && cache.has(String(row.id))) ? cache.get(String(row.id)) : null);
+  const p = (cachedPiutang && typeof cachedPiutang === 'object') ? cachedPiutang : null;
+
   const itemsSum = (Array.isArray(items) ? items : []).reduce((acc, it) => {
     const qty = _rw2ToNum(it?.qty ?? it?.jumlah) ?? 1;
     const harga = _rw2ToNum(it?.harga ?? it?.harga_satuan ?? it?.price) ?? 0;
@@ -1581,7 +1596,7 @@ function _rw2CalcBilling(row, items = [], detailObj = {}) {
   }, 0);
 
   const rawSubtotal = pickNum(['subtotal_kotor', 'subtotalKotor', 'subtotal', 'sub_total', 'total_kotor', 'totalKotor'], [merged, row]);
-  const rawDiskon   = pickNum(['diskon', 'discount', 'potongan', 'diskon_rp', 'diskonRp', 'diskon_nominal'], [merged, row]);
+  const rawDiskon   = pickNum(['diskon', 'discount', 'potongan', 'diskon_rp', 'diskonRp', 'diskon_nominal'], [row, merged]);
   const rawTotal    = pickNum(['total_tagihan', 'totalTagihan', 'total_akhir', 'totalAkhir', 'grand_total', 'grandTotal', 'total_bersih', 'total'], [merged, row]);
   const rawSisa     = pickNum(['sisa', 'sisa_piutang', 'sisaPiutang', 'sisa_tagihan', 'sisaTagihan', 'piutang'], [merged, row]);
   const rawDp       = pickNum(['dp', 'dibayar', 'uang_muka', 'bayar', 'paid'], [merged, row]);
@@ -1589,33 +1604,158 @@ function _rw2CalcBilling(row, items = [], detailObj = {}) {
   const masuk = Math.max(0, _rw2ToNum(row?.masuk) ?? 0);
   const keluar = Math.max(0, _rw2ToNum(row?.keluar) ?? 0);
   const baseAmt = masuk > 0 ? masuk : keluar;
-  const sisa = Math.max(0, rawSisa ?? 0);
+
+  const hasPiutang = Boolean(p);
+  const piutangTotal = hasPiutang ? Math.max(0, _rw2ToNum(p.total_tagihan) ?? 0) : null;
+  const piutangDp    = hasPiutang ? Math.max(0, _rw2ToNum(p.dp) ?? 0) : null;
+  const piutangSisa  = hasPiutang ? Math.max(0, _rw2ToNum(p.sisa_piutang) ?? 0) : null;
+  const piutangStatus = hasPiutang ? String(p.status || '').trim() : '';
+
+  const diskon = Math.max(0, rawDiskon ?? 0);
 
   const subtotalKotor = (rawSubtotal !== null && rawSubtotal > 0)
     ? rawSubtotal
-    : (itemsSum > 0 ? itemsSum : (baseAmt + sisa + Math.max(0, rawDiskon ?? 0)));
+    : (itemsSum > 0
+        ? itemsSum
+        : (piutangTotal !== null && piutangTotal > 0
+            ? piutangTotal + diskon
+            : (baseAmt + Math.max(0, rawSisa ?? 0) + diskon)));
 
-  let diskon = Math.max(0, rawDiskon ?? 0);
   let totalTagihan = 0;
-
   if (rawTotal !== null && rawTotal >= 0) {
     totalTagihan = rawTotal;
-    if (rawDiskon === null && subtotalKotor > totalTagihan) {
-      diskon = subtotalKotor - totalTagihan;
-    }
-  } else if (rawDiskon !== null) {
+  } else if (subtotalKotor > 0 || diskon > 0) {
     totalTagihan = Math.max(0, subtotalKotor - diskon);
-  } else if (rawSisa !== null) {
-    totalTagihan = baseAmt + sisa;
-    if (subtotalKotor > totalTagihan) {
-      diskon = subtotalKotor - totalTagihan;
-    }
+  } else if (piutangTotal !== null) {
+    totalTagihan = piutangTotal;
   } else {
-    totalTagihan = subtotalKotor;
+    totalTagihan = baseAmt;
   }
 
-  const dibayar = rawDp !== null ? rawDp : baseAmt;
-  return { subtotalKotor, diskon, totalTagihan, dibayar, sisa };
+  const sisa = hasPiutang ? piutangSisa : Math.max(0, rawSisa ?? 0);
+  const dibayar = hasPiutang
+    ? (piutangDp !== null ? Math.max(masuk, piutangDp) : masuk)
+    : (rawDp !== null ? rawDp : baseAmt);
+  const terbayar = hasPiutang
+    ? Math.max(dibayar, Math.max(0, (piutangTotal ?? totalTagihan) - sisa))
+    : dibayar;
+  const piutangLunasSetelahDp = hasPiutang && terbayar > masuk;
+  const piutangSelisih = (hasPiutang && piutangTotal !== null && totalTagihan > piutangTotal)
+    ? (totalTagihan - piutangTotal)
+    : 0;
+
+  return {
+    isPenjualan,
+    hasPiutang,
+    subtotalKotor,
+    diskon,
+    totalTagihan,
+    masuk,
+    dibayar,
+    terbayar,
+    sisa,
+    piutangTotal,
+    piutangStatus,
+    piutangLunasSetelahDp,
+    piutangSelisih
+  };
+}
+
+function _rw2BuildBillingBoxHtml(billing, pendingCheck = false) {
+  const statusText = billing.piutangStatus || (billing.sisa > 0 ? 'Belum Lunas' : 'Lunas');
+  const statusBadge = billing.isPenjualan && (billing.hasPiutang || billing.sisa > 0)
+    ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-black ${billing.sisa > 0 ? 'bg-amber-100 text-amber-700' : 'bg-emerald-100 text-emerald-700'}">${_rw2Esc(statusText)}</span>`
+    : '';
+  const paidInfo = billing.piutangLunasSetelahDp
+    ? `<span>DP Awal: <b class="font-mono text-emerald-600">${_rw2Esc(_rw2Rp(billing.masuk))}</b> &bull; Terbayar: <b class="font-mono text-emerald-600">${_rw2Esc(_rw2Rp(billing.terbayar))}</b></span>`
+    : `<span>Dibayar: <b class="font-mono text-emerald-600">${_rw2Esc(_rw2Rp(billing.dibayar))}</b></span>`;
+  const sisaText = pendingCheck ? 'Memuat...' : _rw2Rp(billing.sisa);
+  const sisaClass = pendingCheck
+    ? 'text-slate-400'
+    : (billing.sisa > 0 ? 'text-amber-600' : (billing.hasPiutang ? 'text-emerald-600' : 'text-slate-600'));
+  const showPaidRow = pendingCheck || billing.hasPiutang || billing.sisa > 0 || (billing.totalTagihan > 0 && billing.dibayar !== billing.totalTagihan);
+  const warnRow = billing.piutangSelisih > 0
+    ? `<p class="text-[10px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 mt-1">Catatan: total di tabel piutang (${_rw2Esc(_rw2Rp(billing.piutangTotal))}) berbeda ${_rw2Esc(_rw2Rp(billing.piutangSelisih))} dari Subtotal - Diskon (cek transaksi diskon lama).</p>`
+    : '';
+
+  return [
+    `  <div class="flex items-center justify-between gap-2"><span class="text-slate-500 font-semibold">Subtotal Kotor</span><span class="font-mono font-bold text-slate-700">${_rw2Esc(_rw2Rp(billing.subtotalKotor))}</span></div>`,
+    `  <div class="flex items-center justify-between gap-2"><span class="text-slate-500 font-semibold">Diskon</span><span class="font-mono font-bold ${billing.diskon > 0 ? 'text-rose-600' : 'text-slate-400'}">${billing.diskon > 0 ? '- ' : ''}${_rw2Esc(_rw2Rp(billing.diskon))}</span></div>`,
+    `  <div class="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200"><span class="text-slate-800 font-black flex items-center gap-1.5">Total Tagihan ${statusBadge}</span><span class="font-mono font-black text-blue-700 text-sm">${_rw2Esc(_rw2Rp(billing.totalTagihan))}</span></div>`,
+    showPaidRow
+      ? `  <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-1 border-t border-dashed border-slate-200">${paidInfo}<span>Sisa Piutang: <b class="font-mono ${sisaClass}">${_rw2Esc(sisaText)}</b></span></div>`
+      : '',
+    warnRow
+  ].filter(Boolean).join('\n');
+}
+
+function _rw2ApplyDetailBillingToDom(r) {
+  const trxId = String(r?.id || '');
+  const box = document.getElementById('rw2-det-billing-box');
+  if (!box || box.dataset.trxId !== trxId) return;
+
+  const items = _parseTrxDetailItems(r);
+  const detailObj = _parseTrxDetailJson(r) || {};
+  const billing = _rw2CalcBilling(r, items, detailObj);
+  box.innerHTML = _rw2BuildBillingBoxHtml(billing, false);
+
+  const sisaTop = document.getElementById('rw2-det-sisa-top');
+  if (sisaTop && sisaTop.dataset.trxId === trxId) {
+    const statusSuffix = billing.hasPiutang
+      ? ` <span class="text-[10px] font-bold ${billing.sisa > 0 ? 'text-amber-600' : 'text-emerald-600'}">(${_rw2Esc(billing.piutangStatus || (billing.sisa > 0 ? 'Belum Lunas' : 'Lunas'))})</span>`
+      : '';
+    sisaTop.innerHTML = `${_rw2Esc(_rw2Rp(billing.sisa))}${statusSuffix}`;
+    sisaTop.className = `font-mono font-bold ${billing.sisa > 0 ? 'text-amber-600' : (billing.hasPiutang ? 'text-emerald-600' : 'text-slate-600')}`;
+  }
+}
+
+async function _rw2SyncDetailModalFromDb(r) {
+  if (!r || !r.id || typeof supabaseClient === 'undefined' || !supabaseClient) return;
+  const trxId = String(r.id);
+  const isPenjualan = String(r.kategori || '').trim().toLowerCase() === 'penjualan';
+  const needDiskon = (r.diskon === undefined || r.diskon === null);
+  if (!isPenjualan && !needDiskon) return;
+
+  try {
+    const tasks = [];
+    if (isPenjualan) {
+      tasks.push(
+        supabaseClient
+          .from('piutang')
+          .select('id_penjualan, total_tagihan, dp, sisa_piutang, status')
+          .eq('id_penjualan', trxId)
+          .maybeSingle()
+          .then((res) => ({ kind: 'piutang', res }))
+      );
+    }
+    if (needDiskon) {
+      tasks.push(
+        supabaseClient
+          .from('transaksi')
+          .select('id, diskon, masuk')
+          .eq('id', trxId)
+          .maybeSingle()
+          .then((res) => ({ kind: 'transaksi', res }))
+      );
+    }
+    const results = await Promise.all(tasks);
+    const cache = _rw2GetPiutangCache();
+    for (const item of results) {
+      if (item.res && item.res.error) continue;
+      if (item.kind === 'piutang') {
+        const pData = item.res?.data || null;
+        cache.set(trxId, pData);
+        r._piutang = pData;
+      }
+      if (item.kind === 'transaksi' && item.res?.data && item.res.data.diskon !== undefined) {
+        r.diskon = item.res.data.diskon;
+      }
+    }
+  } catch (err) {
+    console.warn('[riwayat] gagal memuat detail piutang/diskon:', err);
+  } finally {
+    _rw2ApplyDetailBillingToDom(r);
+  }
 }
 
 function copyTrxText(idx) {
@@ -1641,7 +1781,9 @@ function copyTrxText(idx) {
     `Subtotal Kotor: ${_rw2Rp(billing.subtotalKotor)}`,
     billing.diskon > 0 ? `Diskon: - ${_rw2Rp(billing.diskon)}` : '',
     `Total Tagihan: *${_rw2Rp(billing.totalTagihan)}*`,
-    billing.sisa > 0 ? `Dibayar: ${_rw2Rp(billing.dibayar)} | Sisa Piutang: ${_rw2Rp(billing.sisa)}` : '',
+    billing.sisa > 0
+      ? `Dibayar: ${_rw2Rp(billing.dibayar)} | Sisa Piutang: ${_rw2Rp(billing.sisa)} (${billing.piutangStatus || 'Belum Lunas'})`
+      : (billing.piutangLunasSetelahDp ? `DP Awal: ${_rw2Rp(billing.masuk)} | Terbayar: ${_rw2Rp(billing.terbayar)} (Lunas)` : ''),
     r.keterangan ? `Ket: ${r.keterangan}` : ''
   ].filter(Boolean).join('\n');
 
@@ -1651,12 +1793,22 @@ function copyTrxText(idx) {
 function openTrxDetailModalByIdx(idx) {
   const r = (_riwayatState.filteredRows || [])[idx];
   if (!r) return;
+  const trxIdStr = String(r.id || '');
   const pel = _getTrxPelanggan(r) || '-';
   const items = _parseTrxDetailItems(r);
   const detailObj = _parseTrxDetailJson(r) || {};
   const billing = _rw2CalcBilling(r, items, detailObj);
   const isDel = _rw2IsDeleted(r);
   const waktuLabel = _rw2FormatWaktu(r.waktu);
+
+  const canFetchDb = Boolean(r.id && typeof supabaseClient !== 'undefined' && supabaseClient);
+  const needPiutangCheck = canFetchDb && billing.isPenjualan && !isDel && !billing.hasPiutang && billing.masuk < billing.totalTagihan;
+  const sisaTopInitial = needPiutangCheck
+    ? 'Memuat...'
+    : `${_rw2Esc(_rw2Rp(billing.sisa))}${billing.hasPiutang ? ` <span class="text-[10px] font-bold ${billing.sisa > 0 ? 'text-amber-600' : 'text-emerald-600'}">(${_rw2Esc(billing.piutangStatus || (billing.sisa > 0 ? 'Belum Lunas' : 'Lunas'))})</span>` : ''}`;
+  const sisaTopCls = needPiutangCheck
+    ? 'text-slate-400'
+    : (billing.sisa > 0 ? 'text-amber-600' : (billing.hasPiutang ? 'text-emerald-600' : 'text-slate-600'));
 
   const itemsTable = items.length
     ? '<div class="border border-slate-200 rounded-xl overflow-hidden"><table class="w-full text-xs"><thead class="bg-slate-50 text-[10px] uppercase text-slate-500"><tr><th class="p-2 text-left">Item</th><th class="p-2 text-right">Qty</th><th class="p-2 text-right hidden sm:table-cell">Harga</th><th class="p-2 text-right">Subtotal</th></tr></thead><tbody>' +
@@ -1671,21 +1823,12 @@ function openTrxDetailModalByIdx(idx) {
       '</tbody></table></div>'
     : '<p class="text-xs text-slate-400">Tidak ada rincian item.</p>';
 
-  const billingBox = [
-    '<div class="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1.5 text-xs">',
-    `  <div class="flex items-center justify-between gap-2"><span class="text-slate-500 font-semibold">Subtotal Kotor</span><span class="font-mono font-bold text-slate-700">${_rw2Esc(_rw2Rp(billing.subtotalKotor))}</span></div>`,
-    `  <div class="flex items-center justify-between gap-2"><span class="text-slate-500 font-semibold">Diskon</span><span class="font-mono font-bold ${billing.diskon > 0 ? 'text-rose-600' : 'text-slate-400'}">${billing.diskon > 0 ? '- ' : ''}${_rw2Esc(_rw2Rp(billing.diskon))}</span></div>`,
-    `  <div class="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-200"><span class="text-slate-800 font-black">Total Tagihan</span><span class="font-mono font-black text-blue-700 text-sm">${_rw2Esc(_rw2Rp(billing.totalTagihan))}</span></div>`,
-    (billing.sisa > 0 || (billing.totalTagihan > 0 && billing.dibayar !== billing.totalTagihan))
-      ? `  <div class="flex items-center justify-between gap-2 text-[11px] text-slate-500 pt-1 border-t border-dashed border-slate-200"><span>Dibayar: <b class="font-mono text-emerald-600">${_rw2Esc(_rw2Rp(billing.dibayar))}</b></span><span>Sisa: <b class="font-mono ${billing.sisa > 0 ? 'text-amber-600' : 'text-slate-500'}">${_rw2Esc(_rw2Rp(billing.sisa))}</b></span></div>`
-      : '',
-    '</div>'
-  ].filter(Boolean).join('\n');
+  const billingBox = `<div id="rw2-det-billing-box" data-trx-id="${_rw2Esc(trxIdStr)}" class="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1.5 text-xs">\n${_rw2BuildBillingBoxHtml(billing, needPiutangCheck)}\n</div>`;
 
   const html = [
     '<div class="space-y-3">',
     `  <div class="flex items-start justify-between gap-2"><div><h3 class="text-base font-black text-slate-800">${_rw2Esc(pel)}</h3><p class="text-[11px] font-mono text-slate-400">${_rw2Esc(waktuLabel)} • ID: ${_rw2Esc(r.id || '-')}</p></div><span class="px-2 py-0.5 rounded-full text-[10px] font-black ${isDel ? 'bg-rose-100 text-rose-700' : 'bg-blue-100 text-blue-700'}">${_rw2Esc(r.kategori || '-')}</span></div>`,
-    `  <div class="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-3 rounded-xl"><div><p class="text-[10px] font-bold uppercase text-slate-400">Masuk</p><p class="font-mono font-black text-emerald-600">${_rw2Esc(_rw2Rp(r.masuk || 0))}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Keluar</p><p class="font-mono font-black text-rose-600">${_rw2Esc(_rw2Rp(r.keluar || 0))}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Metode</p><p class="font-bold text-slate-700">${_rw2Esc(_getDisplayMethodLabel(r.metode, false) || r.metode || '-')}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Sisa / Piutang</p><p class="font-mono font-bold text-amber-600">${_rw2Esc(_rw2Rp(billing.sisa))}</p></div></div>`,
+    `  <div class="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-3 rounded-xl"><div><p class="text-[10px] font-bold uppercase text-slate-400">Masuk</p><p class="font-mono font-black text-emerald-600">${_rw2Esc(_rw2Rp(r.masuk || 0))}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Keluar</p><p class="font-mono font-black text-rose-600">${_rw2Esc(_rw2Rp(r.keluar || 0))}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Metode</p><p class="font-bold text-slate-700">${_rw2Esc(_getDisplayMethodLabel(r.metode, false) || r.metode || '-')}</p></div><div><p class="text-[10px] font-bold uppercase text-slate-400">Sisa / Piutang</p><p id="rw2-det-sisa-top" data-trx-id="${_rw2Esc(trxIdStr)}" class="font-mono font-bold ${sisaTopCls}">${sisaTopInitial}</p></div></div>`,
     r.keterangan ? `<p class="text-xs text-slate-600"><b>Keterangan:</b> ${_rw2Esc(r.keterangan)}</p>` : '',
     r.catatan_revisi ? `<p class="text-xs text-amber-800 bg-amber-50 border border-amber-200 p-2 rounded-lg"><b>Catatan Revisi:</b> ${_rw2Esc(r.catatan_revisi)}</p>` : '',
     itemsTable,
@@ -1701,6 +1844,9 @@ function openTrxDetailModalByIdx(idx) {
   ].join('\n');
 
   if (typeof openGeneralModal === 'function') openGeneralModal(html, { title: 'Detail Transaksi' });
+  if (canFetchDb && !isDel) {
+    _rw2SyncDetailModalFromDb(r);
+  }
 }
 function openTrxDetailModal(idOrRow) {
   const idx = _rw2RowIdxById(idOrRow);
