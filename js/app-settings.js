@@ -388,6 +388,25 @@ function applyAppBrandingToDOM() {
 
   // Logo hanya dirender jika tersedia di database (fallback ikon Lucide store)
   const applyLogoToBox = (el, fallbackIconSize) => {
+// sideBrandLogoIconOverride: khusus logo di samping judul kasir
+  if (el && el.id === 'side-brand-logo') {
+    el.innerHTML = '';
+    const img = document.createElement('img');
+    img.src = './icon-192x192.png';
+    img.alt = appTitle || 'Logo Kasir';
+    img.className = 'w-full h-full object-cover rounded-2xl';
+    img.onerror = () => {
+      if (!img.dataset.fb512) {
+        img.dataset.fb512 = '1';
+        img.src = './icon-512x512.png';
+      } else {
+        el.innerHTML = '<i data-lucide="wallet" class="w-5 h-5 text-white"></i>';
+        if (typeof lucide !== 'undefined') lucide.createIcons();
+      }
+    };
+    el.appendChild(img);
+    return;
+  }
     if (!el) return;
     if (logoUrl) {
       el.innerHTML = '';
