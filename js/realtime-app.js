@@ -187,7 +187,7 @@ async function checkPendingOrdersCount() {
     if (pendingTbl) {
       const { count, error } = await supabaseClient
         .from(pendingTbl)
-        .select('id', { count: 'exact', head: true })
+        .select('*', { count: 'exact', head: true })
         .not('status', 'in', '(SELESAI,BATAL,CANCEL,DIHAPUS)');
       if (!error && typeof count === 'number') {
         _rtState.pendingCount = count;
@@ -197,7 +197,7 @@ async function checkPendingOrdersCount() {
     }
     const { count, error } = await supabaseClient
       .from('piutang')
-      .select('id', { count: 'exact', head: true })
+      .select('*', { count: 'exact', head: true })
       .gt('sisa', 0);
     if (!error && typeof count === 'number') {
       _rtState.pendingCount = count;
