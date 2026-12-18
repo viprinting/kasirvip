@@ -239,7 +239,7 @@ function filterProducts() {
       ].filter(Boolean).join(' ');
 
       return [
-        `<button type="button" onclick="selectProduct(${JSON.stringify(item.id)})" class="w-full text-left p-3 rounded-xl border border-slate-200/80 hover:border-blue-300 hover:bg-blue-50/40 bg-white transition-all active:scale-[0.99]">`,
+        `<button type="button" onclick="selectProduct(${String(JSON.stringify(item.id ?? '')).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/</g,'&lt;').replace(/>/g,'&gt;')})" class="w-full text-left p-3 rounded-xl border border-slate-200/80 hover:border-blue-300 hover:bg-blue-50/40 bg-white transition-all active:scale-[0.99]">`,
         '  <div class="flex items-start justify-between gap-2">',
         '    <div class="min-w-0 flex-1">',
         `      <p class="text-xs sm:text-sm font-bold text-slate-800 uppercase leading-snug">${escapeHtml(item.nama_barang)}</p>`,
@@ -454,7 +454,7 @@ function checkPriceChange(rowIndexOrEl = 0, explicitNewPrice = null) {
       indicatorEl.classList.remove('hidden');
       indicatorEl.innerHTML = [
         `<span class="text-amber-700 font-semibold">Berubah dari ${formatRupiah(baselinePrice)}</span>`,
-        `<button type="button" onclick="kunciHargaKhususToko(${JSON.stringify(stockItem.id)}, ${currentPrice}, '${escapeAttr(activePelangganObj.kode_toko)}')" class="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-extrabold active:scale-95 transition-all shrink-0">`,
+        `<button type="button" onclick="kunciHargaKhususToko(${String(JSON.stringify(stockItem.id ?? '')).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}, ${currentPrice}, '${escapeAttr(activePelangganObj.kode_toko)}')" class="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-extrabold active:scale-95 transition-all shrink-0">`,
         '  Kunci Harga Toko',
         '</button>'
       ].join('\n');
