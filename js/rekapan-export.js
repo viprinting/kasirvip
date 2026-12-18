@@ -1544,25 +1544,48 @@ function downloadExcel(options = {}) {
 // ============================================================================
 // GENERATE NOTA HTML & SHARE NOTA JPG (DINAMIS DARI TOKO & app_settings.nota_config)
 // ============================================================================
-function _rxPreloadImageCors(url, timeoutMs = 2500) {
+const _rxLogoCache = new Map();
+const _RX_LOGO_FAIL_TTL_MS = 5 * 60 * 1000;
+
+function _rxLoadLogoImageCached(url, timeoutMs = 1200) {
+  const cleanUrl = String(url || '').trim();
+  if (!cleanUrl) return Promise.resolve(null);
+
+  const cached = _rxLogoCache.get(cleanUrl);
+  if (cached) {
+    if (cached.ok && cached.img) return Promise.resolve(cached.img);
+    if (!cached.ok && (Date.now() - cached.failAt) < _RX_LOGO_FAIL_TTL_MS) {
+      return Promise.resolve(null);
+    }
+  }
+
   return new Promise((resolve) => {
-    if (!url) return resolve(false);
     const img = new Image();
     let done = false;
     const finish = (ok) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve(ok);
+      if (ok && img.naturalWidth > 0) {
+        _rxLogoCache.set(cleanUrl, { ok: true, img });
+        resolve(img);
+      } else {
+        _rxLogoCache.set(cleanUrl, { ok: false, failAt: Date.now() });
+        resolve(null);
+      }
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
     img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
     img.onload = () => finish(true);
     img.onerror = () => finish(false);
-    img.src = url;
+    img.src = cleanUrl;
   });
 }
 
+async function _rxPreloadImageCors(url, timeoutMs = 1200) {
+  return Boolean(await _rxLoadLogoImageCached(url, timeoutMs));
+}
 function generateNotaHTML(trx, options = {}) {
   const shop = _rxResolveShopForTrx(trx);
   const cfg = _rxGetNotaConfig(shop);
@@ -1687,72 +1710,442 @@ async function _rxResolveTransaction(trxOrId) {
   return null;
 }
 
-async function shareNotaJPG(trxOrId, options = {}) {
-  if (typeof window === 'undefined' || typeof window.html2canvas === 'undefined') {
-    _rxToast('error', 'Library html2canvas belum termuat.');
-    return false;
+function _rxIsPenjualanTrx(trx) {
+  return String(trx?.kategori || '').trim().toLowerCase() === 'penjualan';
+}
+
+function _rxCanvasRoundRect(ctx, x, y, w, h, r) {
+  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+function _rxCanvasWrapLines(ctx, text, maxWidth) {
+  const raw = String(text ?? '').replace(/\r/g, '');
+  const paragraphs = raw.split('\n');
+  const lines = [];
+
+  for (let p = 0; p < paragraphs.length; p++) {
+    const para = paragraphs[p];
+    if (!para.trim()) {
+      lines.push('');
+      continue;
+    }
+    const words = para.split(/\s+/).filter(Boolean);
+    let current = '';
+
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i];
+      const testLine = current ? (current + ' ' + word) : word;
+      if (ctx.measureText(testLine).width <= maxWidth) {
+        current = testLine;
+        continue;
+      }
+      if (current) {
+        lines.push(current);
+        current = '';
+      }
+      if (ctx.measureText(word).width <= maxWidth) {
+        current = word;
+      } else {
+        let chunk = '';
+        for (let c = 0; c < word.length; c++) {
+          const ch = word[c];
+          if (chunk && ctx.measureText(chunk + ch).width > maxWidth) {
+            lines.push(chunk);
+            chunk = ch;
+          } else {
+            chunk += ch;
+          }
+        }
+        current = chunk;
+      }
+    }
+    if (current) lines.push(current);
   }
 
-  if (typeof showLoading === 'function') showLoading('Menyiapkan nota JPG...');
-  let holder = null;
+  return lines;
+}
+
+function _rxDrawNotaCanvas2D(trx, cfg, logoImg) {
+  const fontSans = "'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+  const fontMono = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+
+  const W = cfg.widthPx;
+  const padX = 24;
+  const innerW = W - padX * 2;
+  const centerX = W / 2;
+
+  const w = _rxFormatWaktu(trx?.waktu || new Date().toISOString());
+  const pelanggan = _rxGetPelangganName(trx);
+  const { items, detail } = _rxExtractItems(trx);
+  const diskon = Math.max(0, Number(trx?.diskon ?? detail?.diskon ?? 0));
+  const dibayar = Math.max(0, Number(trx?.masuk ?? detail?.dp ?? 0));
+  const subtotalItems = items.reduce((s, it) => {
+    const q = Math.max(0, Number(it.qty ?? it.jumlah ?? 1));
+    const h = Math.max(0, Number(it.harga ?? it.harga_satuan ?? 0));
+    return s + Number(it.subtotal ?? (q * h));
+  }, 0);
+  const subtotal = subtotalItems > 0 ? subtotalItems : Math.max(0, Number(detail?.subtotal ?? (dibayar + diskon + Number(detail?.sisa ?? 0))));
+  const total = Math.max(0, Number(detail?.total ?? (subtotal - diskon)));
+  const sisa = Math.max(0, Number(detail?.sisa ?? (total - dibayar)));
+  const isLunas = sisa <= 0;
+  const metodeLabel = _rxGetMethodLabel(trx?.metode, false);
+
+  const contactLines = [];
+  if (cfg.tampilkanAlamat && cfg.alamat) contactLines.push(cfg.alamat);
+  if (cfg.tampilkanTelepon && cfg.telepon) contactLines.push('Telp / WA: ' + cfg.telepon);
+  if (cfg.tampilkanWebsite && cfg.website) contactLines.push(cfg.website);
+  if (cfg.jamOperasional) contactLines.push(cfg.jamOperasional);
+
+  const renderItems = items.length > 0
+    ? items.map((it) => {
+        const q = Math.max(0, Number(it.qty ?? it.jumlah ?? 1));
+        const h = Math.max(0, Number(it.harga ?? it.harga_satuan ?? 0));
+        return {
+          nama: String(it.nama_barang ?? it.nama ?? '-').trim().toUpperCase(),
+          meta: q + ' x ' + _rxRp(h),
+          sub: Number(it.subtotal ?? (q * h))
+        };
+      })
+    : [{
+        nama: String(trx?.keterangan || trx?.kategori || 'PENJUALAN').toUpperCase(),
+        meta: '',
+        sub: subtotal
+      }];
+
+  function renderPass(ctx, dryRun) {
+    let y = 26;
+
+    const drawLine = (x1, y1, x2, y2, color, lineW, dash) => {
+      if (dryRun) return;
+      ctx.save();
+      ctx.beginPath();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineW || 1;
+      if (dash && dash.length) ctx.setLineDash(dash);
+      const yy = (lineW === 1) ? (Math.round(y1) + 0.5) : y1;
+      const yy2 = (lineW === 1) ? (Math.round(y2) + 0.5) : y2;
+      ctx.moveTo(x1, yy);
+      ctx.lineTo(x2, yy2);
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    const drawCenteredWrapped = (text, font, color, lineH) => {
+      ctx.font = font;
+      const lines = _rxCanvasWrapLines(ctx, text, innerW);
+      if (!dryRun) {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = color;
+        for (let i = 0; i < lines.length; i++) {
+          ctx.fillText(lines[i], centerX, y + i * lineH);
+        }
+      }
+      y += lines.length * lineH;
+    };
+
+    const drawMetaRow = (label, value, useMono, weight) => {
+      ctx.font = '500 11.5px ' + fontSans;
+      const labelW = ctx.measureText(label).width;
+      if (!dryRun) {
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(label, padX, y);
+      }
+      ctx.font = String(weight || 700) + ' 11.5px ' + (useMono ? fontMono : fontSans);
+      const valMaxW = Math.max(80, innerW - labelW - 14);
+      const valLines = _rxCanvasWrapLines(ctx, String(value || '-'), valMaxW);
+      if (!dryRun) {
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = '#0f172a';
+        for (let i = 0; i < valLines.length; i++) {
+          ctx.fillText(valLines[i], W - padX, y + i * 16);
+        }
+      }
+      y += Math.max(1, valLines.length) * 16 + 2;
+    };
+
+    const drawTotalRow = (label, valueText, opts) => {
+      const o = opts || {};
+      const rowH = o.rowH || 20;
+      if (!dryRun) {
+        const midY = y + rowH / 2;
+        ctx.textBaseline = 'middle';
+        ctx.font = (o.lblWeight || 500) + ' ' + (o.lblSize || 12) + 'px ' + fontSans;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = o.lblColor || '#475569';
+        ctx.fillText(label, padX, midY);
+
+        ctx.font = (o.valWeight || 700) + ' ' + (o.valSize || 12) + 'px ' + fontMono;
+        ctx.textAlign = 'right';
+        ctx.fillStyle = o.valColor || '#0f172a';
+        ctx.fillText(valueText, W - padX, midY);
+      }
+      y += rowH;
+    };
+
+    if (!dryRun) {
+      ctx.fillStyle = cfg.accentHex;
+      ctx.fillRect(0, 0, W, 6);
+    }
+
+    if (logoImg && logoImg.naturalWidth > 0 && logoImg.naturalHeight > 0) {
+      const ratio = Math.min(160 / logoImg.naturalWidth, 56 / logoImg.naturalHeight, 2);
+      const dw = Math.round(logoImg.naturalWidth * ratio);
+      const dh = Math.round(logoImg.naturalHeight * ratio);
+      if (!dryRun) {
+        ctx.drawImage(logoImg, centerX - dw / 2, y, dw, dh);
+      }
+      y += dh + 10;
+    } else if (cfg.inisial) {
+      if (!dryRun) {
+        ctx.save();
+        _rxCanvasRoundRect(ctx, centerX - 23, y, 46, 46, 14);
+        ctx.fillStyle = cfg.accentHex;
+        ctx.fill();
+        ctx.font = '900 20px ' + fontSans;
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(cfg.inisial, centerX, y + 23.5);
+        ctx.restore();
+      }
+      y += 56;
+    }
+
+    drawCenteredWrapped(String(cfg.header || '').toUpperCase(), '900 20px ' + fontSans, '#0f172a', 25);
+    if (cfg.subjudul) {
+      y += 2;
+      drawCenteredWrapped(cfg.subjudul, '600 11px ' + fontSans, '#475569', 15);
+    }
+    if (contactLines.length) {
+      y += 6;
+      for (let i = 0; i < contactLines.length; i++) {
+        drawCenteredWrapped(contactLines[i], '500 10.5px ' + fontSans, '#64748b', 15);
+      }
+    }
+
+    y += 14;
+    drawLine(padX, y, W - padX, y, '#0f172a', 2);
+    y += 13;
+
+    if (cfg.tampilkanId) drawMetaRow('No. Nota', String(trx?.id || '-'), true, 700);
+    drawMetaRow('Tanggal', w.full, false, 700);
+    drawMetaRow('Pelanggan', String(pelanggan || '-').toUpperCase(), false, 800);
+    if (cfg.tampilkanMetode) drawMetaRow('Pembayaran', metodeLabel || '-', false, 700);
+
+    y += 10;
+    drawLine(padX, y, W - padX, y, '#cbd5e1', 1);
+    y += 6;
+
+    for (let i = 0; i < renderItems.length; i++) {
+      const it = renderItems[i];
+      y += 8;
+      const priceText = _rxRp(it.sub);
+      ctx.font = '800 12px ' + fontMono;
+      const priceW = ctx.measureText(priceText).width;
+      const nameMaxW = Math.max(100, innerW - priceW - 14);
+
+      ctx.font = '700 12px ' + fontSans;
+      const nameLines = _rxCanvasWrapLines(ctx, it.nama, nameMaxW);
+      if (!dryRun) {
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = '#0f172a';
+        for (let k = 0; k < nameLines.length; k++) {
+          ctx.fillText(nameLines[k], padX, y + k * 16);
+        }
+        ctx.font = '800 12px ' + fontMono;
+        ctx.textAlign = 'right';
+        ctx.fillText(priceText, W - padX, y);
+      }
+      y += nameLines.length * 16;
+
+      if (it.meta) {
+        if (!dryRun) {
+          ctx.font = '500 11px ' + fontSans;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          ctx.fillStyle = '#64748b';
+          ctx.fillText(it.meta, padX, y + 2);
+        }
+        y += 15;
+      }
+
+      y += 8;
+      drawLine(padX, y, W - padX, y, '#e2e8f0', 1, [4, 3]);
+    }
+
+    y += 12;
+    drawTotalRow('Subtotal', _rxRp(subtotal), { lblColor: '#475569', valColor: '#0f172a' });
+    if (diskon > 0) {
+      drawTotalRow('Diskon', '- ' + _rxRp(diskon), { lblColor: '#be123c', valColor: '#be123c' });
+    }
+
+    y += 6;
+    drawLine(padX, y, W - padX, y, '#0f172a', 2);
+    y += 9;
+    drawTotalRow('TOTAL', _rxRp(total), {
+      lblSize: 13,
+      lblWeight: 900,
+      lblColor: '#0f172a',
+      valSize: 18,
+      valWeight: 900,
+      valColor: cfg.accentHex,
+      rowH: 28
+    });
+    y += 5;
+    drawTotalRow('Dibayar', _rxRp(dibayar), { lblColor: '#475569', valColor: '#0f172a' });
+    if (sisa > 0) {
+      drawTotalRow('Sisa Tagihan', _rxRp(sisa), { lblWeight: 800, valWeight: 800, lblColor: '#b45309', valColor: '#b45309' });
+    }
+
+    y += 10;
+    if (cfg.tampilkanStatus) {
+      const badgeText = isLunas ? cfg.labelLunas : cfg.labelBelumLunas;
+      ctx.font = '900 10px ' + fontSans;
+      const tw = ctx.measureText(badgeText).width;
+      const bw = Math.min(innerW, Math.ceil(tw + 28));
+      const bh = 22;
+      y += 4;
+      if (!dryRun) {
+        const bx = centerX - bw / 2;
+        ctx.save();
+        _rxCanvasRoundRect(ctx, bx, y, bw, bh, bh / 2);
+        ctx.fillStyle = isLunas ? '#ecfdf5' : '#fffbeb';
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = isLunas ? '#059669' : '#d97706';
+        ctx.stroke();
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = isLunas ? '#047857' : '#b45309';
+        ctx.fillText(badgeText, centerX, y + bh / 2 + 0.5);
+        ctx.restore();
+      }
+      y += bh + 14;
+    }
+
+    drawLine(padX, y, W - padX, y, '#cbd5e1', 1, [4, 3]);
+    y += 13;
+    drawCenteredWrapped(cfg.footer || '', '500 10.5px ' + fontSans, '#64748b', 15);
+    y += 22;
+
+    return Math.ceil(y);
+  }
+
+  const measureCanvas = document.createElement('canvas');
+  measureCanvas.width = 1;
+  measureCanvas.height = 1;
+  const totalH = renderPass(measureCanvas.getContext('2d'), true);
+
+  let scale = Math.min(2, Math.max(1, Number(cfg.scale) || 2));
+  if (totalH * scale > 12000) scale = Math.max(1, 12000 / totalH);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(W * scale);
+  canvas.height = Math.round(totalH * scale);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(scale, scale);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, W, totalH);
+  renderPass(ctx, false);
+
+  return canvas;
+}
+
+function _rxCanvasToJpegBlob(canvas, quality) {
+  return new Promise((resolve, reject) => {
+    try {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Gagal mengonversi gambar nota ke JPG.'));
+      }, 'image/jpeg', quality);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+async function shareNotaJPG(trxOrId, options = {}) {
+  let loadingShown = false;
+  const startLoad = (msg) => {
+    if (!loadingShown && typeof showLoading === 'function') {
+      showLoading(msg);
+      loadingShown = true;
+    }
+  };
+  const stopLoad = () => {
+    if (loadingShown && typeof hideLoading === 'function') {
+      hideLoading();
+      loadingShown = false;
+    }
+  };
 
   try {
+    const needFetch = !(trxOrId && typeof trxOrId === 'object');
+    if (needFetch) startLoad('Menyiapkan nota JPG...');
+
     const trx = await _rxResolveTransaction(trxOrId);
     if (!trx) {
       _rxToast('error', 'Data transaksi untuk nota tidak ditemukan.');
       return false;
     }
+    if (!_rxIsPenjualanTrx(trx)) {
+      _rxToast('warning', 'Nota JPG hanya tersedia untuk transaksi Penjualan.');
+      return false;
+    }
 
+    startLoad('Menyiapkan nota JPG...');
     const shop = _rxResolveShopForTrx(trx);
     const cfg = _rxGetNotaConfig(shop);
+    if (options.header) cfg.header = options.header;
+    if (options.alamat) cfg.alamat = options.alamat;
+    if (options.telepon) cfg.telepon = options.telepon;
+    if (options.footer) cfg.footer = options.footer;
+    if (options.logoUrl !== undefined) cfg.logoUrl = options.logoUrl;
 
-    // Preload logo dengan CORS agar canvas tidak tainted saat diekspor ke JPEG
-    let allowLogo = Boolean(cfg.tampilkanLogo && cfg.logoUrl);
-    if (allowLogo) {
-      allowLogo = await _rxPreloadImageCors(cfg.logoUrl, 2500);
+    const shouldLoadLogo = Boolean(options.allowLogo !== false && cfg.tampilkanLogo && cfg.logoUrl);
+    const logoImg = shouldLoadLogo ? await _rxLoadLogoImageCached(cfg.logoUrl, 1200) : null;
+
+    let canvas = _rxDrawNotaCanvas2D(trx, cfg, logoImg);
+    let blob;
+    try {
+      blob = await _rxCanvasToJpegBlob(canvas, cfg.quality);
+    } catch (blobErr) {
+      if (logoImg && cfg.logoUrl) {
+        _rxLogoCache.set(String(cfg.logoUrl).trim(), { ok: false, failAt: Date.now() });
+        canvas = _rxDrawNotaCanvas2D(trx, cfg, null);
+        blob = await _rxCanvasToJpegBlob(canvas, cfg.quality);
+      } else {
+        throw blobErr;
+      }
     }
 
-    holder = document.createElement('div');
-    holder.style.position = 'fixed';
-    holder.style.left = '-9999px';
-    holder.style.top = '0';
-    holder.style.zIndex = '-1';
-    holder.style.background = '#ffffff';
-    holder.innerHTML = generateNotaHTML(trx, { ...options, allowLogo });
-    document.body.appendChild(holder);
-
-    // Beri sedikit jeda agar layout & font selesai dihitung browser
-    await new Promise((resolve) => setTimeout(resolve, 60));
-
-    const canvas = await window.html2canvas(holder.firstElementChild || holder, {
-      scale: cfg.scale,
-      backgroundColor: '#ffffff',
-      useCORS: true,
-      allowTaint: false,
-      logging: false
-    });
-
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', cfg.quality));
-    if (!blob) {
-      throw new Error('Gagal mengonversi gambar nota ke JPG.');
-    }
-
-    const fileName = `Nota_${_rxSafeFilePart(cfg.header, 'Toko')}_${_rxSafeFilePart(trx.id || Date.now(), 'TRX')}.jpg`;
+    const fileName = 'Nota_' + _rxSafeFilePart(cfg.header, 'Toko') + '_' + _rxSafeFilePart(trx.id || Date.now(), 'TRX') + '.jpg';
     const file = new File([blob], fileName, { type: 'image/jpeg' });
     const forceDownload = options.mode === 'download';
 
     if (!forceDownload && navigator.canShare && navigator.canShare({ files: [file] })) {
-      if (typeof hideLoading === 'function') hideLoading();
+      stopLoad();
       try {
         await navigator.share({
-          title: `Nota ${cfg.header}`,
-          text: `Nota transaksi ${_rxGetPelangganName(trx)} (${trx.id || ''})`,
+          title: 'Nota ' + cfg.header,
+          text: 'Nota penjualan ' + _rxGetPelangganName(trx) + (trx.id ? ' (' + trx.id + ')' : ''),
           files: [file]
         });
         return true;
       } catch (shareErr) {
         if (shareErr && shareErr.name === 'AbortError') return false;
-        // Jika share dibatalkan/gagal sistem, lanjutkan ke download otomatis
       }
     }
 
@@ -1765,26 +2158,15 @@ async function shareNotaJPG(trxOrId, options = {}) {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
 
-    _rxToast('success', `Nota JPG "${fileName}" berhasil diunduh.`);
+    _rxToast('success', 'Nota JPG "' + fileName + '" berhasil diunduh.');
     return true;
   } catch (err) {
     console.error('[rekapan-export] shareNotaJPG error:', err);
-    _rxToast('error', `Gagal membuat nota JPG: ${err.message}`, 3500);
+    _rxToast('error', 'Gagal membuat nota JPG: ' + (err?.message || err), 3500);
     return false;
   } finally {
-    if (holder && holder.parentNode) holder.remove();
-    if (typeof hideLoading === 'function') hideLoading();
+    stopLoad();
   }
 }
-
-// Ekspos ke global scope agar mudah dipanggil dari riwayat.js & tombol inline
-window.renderRekapanPenjualan = renderRekapanPenjualan;
-window.getProcessedRekapanRows = getProcessedRekapanRows;
-window.syncCheckboxes = syncCheckboxes;
-window.markPriceEdited = markPriceEdited;
-window.prosesUpdateTerpilihLangsung = prosesUpdateTerpilihLangsung;
-window.kirimRekapanKeSpreadsheet = kirimRekapanKeSpreadsheet;
-window.salinRekapanKeClipboard = salinRekapanKeClipboard;
-window.downloadExcel = downloadExcel;
 window.generateNotaHTML = generateNotaHTML;
 window.shareNotaJPG = shareNotaJPG;
