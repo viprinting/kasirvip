@@ -551,7 +551,7 @@ async function kunciHargaKhususToko(stokId, hargaBaru, kodeTokoOverride = null, 
 }
 
 // ============================================================================
-// SCANNER BARCODE RESI (html5-qrcode)
+// SCANNER QR CODE / KODE 2D RESI (html5-qrcode)
 // ============================================================================
 function _playScannerBeep() {
   try {
@@ -573,10 +573,25 @@ function _playScannerBeep() {
   } catch (_) {}
 }
 
+function _get2DFormatsToSupport(cfg) {
+  const F = (typeof window !== 'undefined' && window.Html5QrcodeSupportedFormats)
+    ? window.Html5QrcodeSupportedFormats
+    : null;
+  if (!F) return [];
+
+  const allowed = Array.isArray(cfg?.formats) && cfg.formats.length
+    ? cfg.formats.map((x) => String(x || '').trim().toUpperCase()).filter(Boolean)
+    : ['QR_CODE', 'DATA_MATRIX', 'PDF_417', 'AZTEC'];
+
+  return allowed
+    .map((name) => F[name])
+    .filter((val) => val !== undefined);
+}
+
 async function bukaScanner(onSuccessCallback = null, targetInputId = null) {
   if (_scannerStarting) return;
   if (typeof window === 'undefined' || typeof window.Html5Qrcode === 'undefined') {
-    if (typeof toast === 'function') toast('error', 'Library scanner barcode belum termuat.');
+    if (typeof toast === 'function') toast('error', 'Library scanner QR Code / Kode 2D belum termuat.');
     return;
   }
 
@@ -591,26 +606,38 @@ async function bukaScanner(onSuccessCallback = null, targetInputId = null) {
   modal.style.display = 'flex';
   activeModal = 'scanner-modal';
   _scannerStarting = true;
+  if (typeof refreshIcons === 'function') refreshIcons(modal);
 
   const cfg = (typeof getSetting === 'function') ? getSetting('scanner_config', {}) : {};
-  const fps = Number(cfg.fps || 10);
-  const qrWidth = Number(cfg.qrbox_width || 300);
-  const qrHeight = Number(cfg.qrbox_height || 100);
+  const fps = Number(cfg.fps || 12);
   const aspectRatio = Number(cfg.aspect_ratio || 1.0);
   const facingMode = String(cfg.facing_mode || 'environment');
+  const formatsToSupport = _get2DFormatsToSupport(cfg);
+
+  const qrbox2D = (viewfinderWidth, viewfinderHeight) => {
+    const minEdge = Math.min(viewfinderWidth || 300, viewfinderHeight || 300);
+    const maxAllowed = Math.max(50, minEdge - 16);
+    const cfgSize = Number(cfg.qrbox_size || 0);
+    const preferred = cfgSize > 0 ? cfgSize : Math.round(minEdge * 0.72);
+    const size = Math.min(maxAllowed, Math.max(Math.min(180, maxAllowed), Math.min(280, preferred)));
+    return { width: size, height: size };
+  };
 
   try {
     if (html5QrcodeScanner) {
       await tutupScanner(true);
     }
 
-    html5QrcodeScanner = new window.Html5Qrcode('reader');
+    const initConfig = formatsToSupport.length
+      ? { formatsToSupport, verbose: false }
+      : { verbose: false };
+    html5QrcodeScanner = new window.Html5Qrcode('reader', initConfig);
 
     await html5QrcodeScanner.start(
       { facingMode },
       {
         fps,
-        qrbox: { width: qrWidth, height: qrHeight },
+        qrbox: qrbox2D,
         aspectRatio
       },
       async (decodedText) => {
@@ -646,13 +673,12 @@ async function bukaScanner(onSuccessCallback = null, targetInputId = null) {
     await tutupScanner(false);
     const msg = /permission|notallowed/i.test(String(err))
       ? 'Izin kamera ditolak. Aktifkan akses kamera di pengaturan browser Anda.'
-      : 'Tidak dapat mengakses kamera perangkat untuk memindai barcode.';
+      : 'Tidak dapat mengakses kamera perangkat untuk memindai QR Code / Kode 2D.';
     if (typeof toast === 'function') toast('error', msg, 3500);
   } finally {
     _scannerStarting = false;
   }
 }
-
 async function tutupScanner(keepModalOpen = false) {
   if (html5QrcodeScanner) {
     const instance = html5QrcodeScanner;
