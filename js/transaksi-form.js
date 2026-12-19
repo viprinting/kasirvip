@@ -398,7 +398,7 @@ function renderFormPenjualan(options = {}) {
     '          </div>',
     '          <div>',
     '            <label for="pj-dp" class="block text-[10px] font-extrabold uppercase tracking-wider text-slate-500 mb-1">DP / Dibayar (Rp)</label>',
-    `            <input type="text" inputmode="numeric" id="pj-dp" value="${editDp > 0 ? maskNominal(editDp) : ''}" oninput="maskNominal(this); calcTotal()" placeholder="Lunas" class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-right font-mono outline-none focus:ring-2 focus:ring-emerald-500">`,
+    `            <input type="text" inputmode="numeric" id="pj-dp" value="${editDp > 0 ? maskNominal(editDp) : ''}" oninput="maskNominal(this); calcTotal()" placeholder="0" class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-right font-mono outline-none focus:ring-2 focus:ring-emerald-500">`,
     '          </div>',
     '        </div>',
     '        <div class="rounded-2xl bg-slate-900 text-white p-4 space-y-1.5">',
@@ -737,7 +737,7 @@ function calcTotal() {
   }
   if (totDisp) totDisp.textContent = formatRupiah(total);
   if (sisaRow && sisaDisp) {
-    sisaRow.classList.toggle('hidden', !(hasExplicitDp && sisa > 0));
+    sisaRow.classList.toggle('hidden', sisa <= 0);
     sisaDisp.textContent = formatRupiah(sisa);
   }
 
