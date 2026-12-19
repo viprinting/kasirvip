@@ -2549,7 +2549,11 @@ function downloadExcel(options = {}) {
     window.XLSX.utils.book_append_sheet(wb, wsPiutang, _rxSafeSheetName(cfg.sheetPiutang, usedSheets));
   }
 
-  const stamp = new Date().toISOString().slice(0, 10);
+  const stamp = (typeof _getTodayDateKey === 'function')
+    ? _getTodayDateKey()
+    : ((typeof getTodayDateInput === 'function')
+      ? getTodayDateInput()
+      : new Date(Date.now() + 480 * 60000).toISOString().slice(0, 10));
   const fileName = `${_rxSafeFilePart(cfg.filePrefix, 'Laporan')}_${_rxSafeFilePart(periodLabel, stamp)}_${stamp}.xlsx`;
 
   try {

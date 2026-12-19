@@ -60,6 +60,9 @@ function _isRiwayatAdmin() {
 
 function _getTzOffsetMinutes() {
   const raw = (typeof getSetting === 'function') ? getSetting('timezone_offset_minutes', null) : null;
+  if (raw === null || raw === undefined || typeof raw === 'boolean' || String(raw).trim() === '') {
+    return 480; // Default WITA (UTC+8)
+  }
   const num = Number(raw);
   if (Number.isFinite(num) && num >= -720 && num <= 840) return Math.trunc(num);
   return 480; // Default WITA (UTC+8)
