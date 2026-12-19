@@ -377,7 +377,7 @@ INSERT INTO public.app_settings (key, kategori, deskripsi, value_json, is_public
     'integrasi',
     'Konfigurasi integrasi Google Apps Script untuk pengiriman rekapan penjualan harian.',
     '{
-        "script_url": "https://script.google.com/macros/s/AKfycbwCG47I2o-SqmzTOsmO-RV2rrn9fY_ULCpvMs2yYmFvniSdllH_SXxEqSF0alt_NA/exec",
+        "script_url": "https://script.google.com/macros/s/AKfycbwIG-jW3-6rVjrPMc2Fb3Bkppf_weFu-SRfZrKKiVK3CmQ3eK2wWFd-HTdyecNVIH1FSg/exec",
         "action": "simpan_rekapan_harian_v2",
         "is_locked_on_send": true,
         "ket_belum_bayar": "Belum Bayar"

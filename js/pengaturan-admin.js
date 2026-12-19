@@ -550,7 +550,7 @@ function _cfgRenderGlobalTab() {
     inp('sg-logo', 'URL Logo', _cfgVal('logo_url', '')),
     inp('sg-panduan', 'URL Panduan PDF', _cfgVal('panduan_pdf_url', '')),
     inp('sg-creator', 'Creator Label', _cfgVal('creator_label', '')),
-    inp('sg-apps-script', 'Apps Script Webhook URL', _cfgVal('apps_script_url', '')),
+    inp('sg-apps-script', 'Apps Script Webhook URL', (() => { const _p = (r) => { if (r && typeof r === 'object' && !Array.isArray(r)) return r; let t = String(r || '').trim(); if (!t) return {}; if (t.includes('&quot;') || t.includes('&#34;')) t = t.replace(/&quot;|&#34;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'); try { const o = JSON.parse(t); return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {}; } catch (_) { return {}; } }; const u1 = String(_p(_cfgVal('rekap_spreadsheet_config', '')).script_url || '').trim(); const u2 = (typeof getSetting === 'function') ? String(_p(getSetting('rekap_spreadsheet_config', {})).script_url || '').trim() : ''; return u1 || u2 || _cfgVal('apps_script_url', ''); })()),
     inp('sg-max-toko', 'Batas Maksimal Toko', _cfgVal('max_shops', '10')),
     inp('sg-fallback-kode', 'Fallback Kode Toko', _cfgVal('fallback_shop_kode', '')),
     '    </div>',
@@ -580,13 +580,52 @@ async function _cfgSaveGlobal() {
     if (!t) return fallback;
     try { return JSON.parse(t); } catch (_) { return fallback; }
   };
+  const _parseRekapObj = (raw) => {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return { ...raw };
+    let t = String(raw || '').trim();
+    if (!t) return {};
+    if (t.includes('&quot;') || t.includes('&#34;')) {
+      t = t.replace(/&quot;|&#34;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+    }
+    try {
+      const o = JSON.parse(t);
+      return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+    } catch (_) {
+      return {};
+    }
+  };
+  const appsScriptUrl = String(document.getElementById('sg-apps-script')?.value || '').trim();
+  let rekapCfg = _parseRekapObj(_cfgVal('rekap_spreadsheet_config', ''));
+  if (!Object.keys(rekapCfg).length && typeof getSetting === 'function') {
+    rekapCfg = _parseRekapObj(getSetting('rekap_spreadsheet_config', {}));
+  }
+  if (!Object.keys(rekapCfg).length) {
+    try {
+      const { data: liveRow, error: liveErr } = await supabaseClient
+        .from('app_settings')
+        .select('value_json')
+        .eq('key', 'rekap_spreadsheet_config')
+        .maybeSingle();
+      if (liveErr) {
+        _cfgToast('warning', 'Gagal membaca konfigurasi rekapan saat ini. Coba ulangi.');
+        return;
+      }
+      rekapCfg = (liveRow && liveRow.value_json)
+        ? _parseRekapObj(liveRow.value_json)
+        : { action: 'simpan_rekapan_harian_v2', ket_belum_bayar: 'Belum Bayar', is_locked_on_send: true };
+    } catch (_) {
+      _cfgToast('warning', 'Gagal membaca konfigurasi rekapan saat ini. Coba ulangi.');
+      return;
+    }
+  }
   const entries = [
     { key: 'app_title', value_json: String(document.getElementById('sg-title')?.value || '').trim() },
     { key: 'app_version', value_json: String(document.getElementById('sg-version')?.value || '1.0.0').trim() },
     { key: 'logo_url', value_json: String(document.getElementById('sg-logo')?.value || '').trim() },
     { key: 'panduan_pdf_url', value_json: String(document.getElementById('sg-panduan')?.value || '').trim() },
     { key: 'creator_label', value_json: String(document.getElementById('sg-creator')?.value || '').trim() },
-    { key: 'apps_script_url', value_json: String(document.getElementById('sg-apps-script')?.value || '').trim() },
+    { key: 'apps_script_url', value_json: appsScriptUrl },
+    { key: 'rekap_spreadsheet_config', value_json: { ...rekapCfg, script_url: appsScriptUrl } },
     { key: 'max_shops', value_json: parseInt(document.getElementById('sg-max-toko')?.value || '10', 10) || 10 },
     { key: 'fallback_shop_kode', value_json: String(document.getElementById('sg-fallback-kode')?.value || '').trim().toUpperCase() },
     { key: 'hidden_keywords_non_admin', value_json: _cfgCsvToArr(document.getElementById('sg-hidden-kw')?.value) },
