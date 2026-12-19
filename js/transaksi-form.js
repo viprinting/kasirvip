@@ -720,7 +720,7 @@ function calcTotal() {
 
   const dpText = String(dpEl?.value || '').trim();
   const hasExplicitDp = dpText !== '';
-  const dpNominal = hasExplicitDp ? Math.max(0, unmask(dpText)) : total;
+  const dpNominal = hasExplicitDp ? Math.max(0, unmask(dpText)) : 0;
   const sisa = Math.max(0, total - dpNominal);
 
   const subDisp = document.getElementById('pj-subtotal-display');
@@ -911,9 +911,9 @@ function tampilkanKonfirmasi() {
     diskonEl.textContent = `- ${formatRupiah(validated.diskon)}`;
   }
   if (dpEl) {
-    dpEl.textContent = validated.hasExplicitDp
-      ? `${formatRupiah(validated.dp)}${validated.sisa > 0 ? ' (Piutang: ' + formatRupiah(validated.sisa) + ')' : ' (Lunas)'}`
-      : `${formatRupiah(validated.total)} (Lunas)`;
+    dpEl.textContent = validated.dp >= validated.total && validated.total > 0
+      ? `${formatRupiah(validated.dp)} (Lunas)`
+      : `${formatRupiah(validated.dp)}${validated.sisa > 0 ? ' (Piutang: ' + formatRupiah(validated.sisa) + ')' : ''}`;
   }
   if (totalEl) totalEl.textContent = formatRupiah(validated.total);
 
@@ -1778,3 +1778,4 @@ function _bindTransaksiFormListeners() {
 }
 
 _bindTransaksiFormListeners();
+
