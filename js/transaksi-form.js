@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 // js/transaksi-form.js
 // Formulir Penjualan, Pembelian, Operasional & Refund (100% dinamis dari DB).
 // Bagian 1: Helper config, Mode Pintas generik, UI Penjualan, Item, Kalkulasi,
@@ -1219,8 +1219,8 @@ function renderFormPembelian() {
     metodeHtml,
     '        </div>',
     '        <div>',
-    '          <label for="pb-dibayar" class="block text-[10px] font-extrabold uppercase tracking-wider text-slate-500 mb-1">Dibayar Sekarang (Kosong = Lunas)</label>',
-    '          <input type="text" inputmode="numeric" id="pb-dibayar" oninput="maskNominal(this); calcPembelianTotal()" placeholder="Lunas" class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-right font-mono outline-none focus:ring-2 focus:ring-indigo-500">',
+    '          <label for="pb-dibayar" class="block text-[10px] font-extrabold uppercase tracking-wider text-slate-500 mb-1">Dibayar Sekarang (Kosong = 0)</label>',
+    '          <input type="text" inputmode="numeric" id="pb-dibayar" oninput="maskNominal(this); calcPembelianTotal()" placeholder="0" class="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-right font-mono outline-none focus:ring-2 focus:ring-indigo-500">',
     '        </div>',
     '        <div class="rounded-2xl bg-slate-900 text-white p-4 space-y-1.5">',
     '          <div class="flex justify-between items-baseline">',
@@ -1304,7 +1304,7 @@ function calcPembelianTotal() {
 
   const bayarStr = String(document.getElementById('pb-dibayar')?.value || '').trim();
   const hasExplicit = bayarStr !== '';
-  const dibayar = hasExplicit ? Math.max(0, unmask(bayarStr)) : total;
+  const dibayar = hasExplicit ? Math.max(0, unmask(bayarStr)) : 0;
   const utang = Math.max(0, total - dibayar);
 
   const totEl = document.getElementById('pb-total-display');
