@@ -437,6 +437,9 @@ function getProcessedRekapanRows(rowsOverride = null, options = {}) {
           subtotal,
           diskon_trx: idx === 0 ? diskonTrx : 0,
           sisa_trx: idx === 0 ? sisaTrx : 0,
+          trx_sisa_total: sisaTrx,
+          trx_status_raw: String(detail?.status_bayar ?? detail?.status ?? trx.status ?? '').trim(),
+          warna_pelanggan: String(custMeta?.warna || '').trim(),
           metode: metodeRaw,
           metode_label: metodeLabel,
           toko_kode: tokoKode,
@@ -469,6 +472,9 @@ function getProcessedRekapanRows(rowsOverride = null, options = {}) {
         subtotal: nominal,
         diskon_trx: diskonTrx,
         sisa_trx: sisaTrx,
+        trx_sisa_total: sisaTrx,
+        trx_status_raw: String(detail?.status_bayar ?? detail?.status ?? trx.status ?? '').trim(),
+        warna_pelanggan: String(custMeta?.warna || '').trim(),
         metode: metodeRaw,
         metode_label: metodeLabel,
         toko_kode: tokoKode,
@@ -1664,12 +1670,237 @@ async function prosesUpdateTerpilihLangsung() {
 }
 
 // ============================================================================
-// KIRIM REKAPAN KE SPREADSHEET (URL DARI getSetting('apps_script_url'))
+// HELPER INTEGRASI GOOGLE APPS SCRIPT (doPost simpan_rekapan_harian_v2)
+// ============================================================================
+function _rxToIsoDateStandard(raw) {
+  const str = String(raw || '').trim();
+  if (!str) return '';
+  const mIso = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (mIso) return `${mIso[1]}-${mIso[2]}-${mIso[3]}`;
+  const mDmy = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (mDmy) {
+    const dd = String(mDmy[1]).padStart(2, '0');
+    const mm = String(mDmy[2]).padStart(2, '0');
+    return `${mDmy[3]}-${mm}-${dd}`;
+  }
+  return '';
+}
+
+function _rxEvalPiutangRowPaid(p) {
+  if (!p || typeof p !== 'object') return null;
+  if (p.is_lunas === true || p.lunas === true) return true;
+
+  const statusStr = String(p.status ?? p.status_bayar ?? p.status_piutang ?? '').trim().toUpperCase();
+  const hasBelum = /BELUM|PENDING|SEBAGIAN|CICIL|AKTIF|OPEN|UNPAID|TERUTANG/.test(statusStr);
+  const hasLunas = !hasBelum && /\b(LUNAS|PAID|SELESAI)\b/.test(statusStr);
+
+  const sisaCandidates = [p.sisa, p.sisa_piutang, p.sisa_tagihan, p.nominal_sisa];
+  let sisaVal = null;
+  for (const cand of sisaCandidates) {
+    if (cand !== undefined && cand !== null && cand !== '') {
+      const num = Number(cand);
+      if (Number.isFinite(num)) {
+        sisaVal = num;
+        break;
+      }
+    }
+  }
+
+  if (sisaVal === null) {
+    const totalCand = p.total ?? p.total_tagihan ?? p.total_piutang ?? p.nominal ?? p.jumlah_piutang ?? p.jumlah;
+    const bayarCand = p.terbayar ?? p.sudah_dibayar ?? p.dibayar ?? p.total_bayar ?? p.jumlah_bayar;
+    if (totalCand !== undefined && totalCand !== null && totalCand !== '' &&
+        bayarCand !== undefined && bayarCand !== null && bayarCand !== '') {
+      const t = Number(totalCand);
+      const b = Number(bayarCand);
+      if (Number.isFinite(t) && Number.isFinite(b)) {
+        sisaVal = t - b;
+      }
+    }
+  }
+
+  if (hasLunas) return true;
+  if (sisaVal !== null) return sisaVal <= 0;
+  if (hasBelum) return false;
+  return null;
+}
+
+function _rxExtractPiutangTrxIds(p) {
+  const keys = ['trx_id', 'id_transaksi', 'transaksi_id', 'id_trx', 'ref_id', 'referensi'];
+  const out = [];
+  for (const k of keys) {
+    const v = p[k];
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      out.push(String(v).trim().toUpperCase());
+    }
+  }
+  if (typeof p.id === 'string' && /^TRX-/i.test(p.id.trim())) {
+    out.push(p.id.trim().toUpperCase());
+  }
+  if (p.detail && typeof p.detail === 'object') {
+    for (const k of ['trx_id', 'id_transaksi', 'transaksi_id']) {
+      const v = p.detail[k];
+      if (v !== undefined && v !== null && String(v).trim() !== '') {
+        out.push(String(v).trim().toUpperCase());
+      }
+    }
+  }
+  return Array.from(new Set(out));
+}
+
+async function _rxFetchAllTableSafe(tableName, selectCols) {
+  if (typeof supabaseClient === 'undefined' || !supabaseClient) return [];
+  const pageSize = 1000;
+  const loadWithSelect = async (cols) => {
+    const rows = [];
+    let from = 0;
+    while (true) {
+      const { data, error } = await supabaseClient
+        .from(tableName)
+        .select(cols)
+        .range(from, from + pageSize - 1);
+      if (error) throw error;
+      if (!Array.isArray(data) || data.length === 0) break;
+      rows.push(...data);
+      if (data.length < pageSize) break;
+      from += pageSize;
+    }
+    return rows;
+  };
+  try {
+    return await loadWithSelect(selectCols);
+  } catch (_) {
+    try {
+      return await loadWithSelect('*');
+    } catch (err2) {
+      console.warn(`[rekapan-export] Gagal membaca tabel ${tableName}:`, err2);
+      return [];
+    }
+  }
+}
+
+async function _rxLoadGasLookupMaps() {
+  const stokById = new Map();
+  const stokByName = new Map();
+  const warnaByName = new Map();
+  const piutangPaidMap = new Map();
+
+  const memPelanggan = (typeof dataPelangganGlobal !== 'undefined' && Array.isArray(dataPelangganGlobal))
+    ? dataPelangganGlobal
+    : [];
+  memPelanggan.forEach((p) => {
+    if (!p || !p.nama) return;
+    const w = String(p.warna || '').trim();
+    if (w) warnaByName.set(String(p.nama).trim().toUpperCase(), w);
+  });
+
+  const registerPiutangRows = (rows) => {
+    if (!Array.isArray(rows)) return;
+    rows.forEach((p) => {
+      if (!p || typeof p !== 'object') return;
+      const paidState = _rxEvalPiutangRowPaid(p);
+      if (paidState === null) return;
+      const ids = _rxExtractPiutangTrxIds(p);
+      ids.forEach((idUpper) => {
+        const cur = piutangPaidMap.get(idUpper) || { anyUnpaid: false, anyPaid: false };
+        if (paidState) cur.anyPaid = true;
+        else cur.anyUnpaid = true;
+        piutangPaidMap.set(idUpper, cur);
+      });
+    });
+  };
+
+  if (typeof piutangList !== 'undefined' && Array.isArray(piutangList)) {
+    registerPiutangRows(piutangList);
+  } else if (Array.isArray(window.piutangList)) {
+    registerPiutangRows(window.piutangList);
+  }
+
+  const [stokRows, pelangganRows, piutangRows] = await Promise.all([
+    _rxFetchAllTableSafe('stok', 'id, nama_barang, kategori, harga_jual_reseller'),
+    _rxFetchAllTableSafe('pelanggan', 'id, nama, warna, is_toko, kode_toko'),
+    _rxFetchAllTableSafe('piutang', '*')
+  ]);
+
+  stokRows.forEach((s) => {
+    if (!s || typeof s !== 'object') return;
+    if (s.id !== undefined && s.id !== null) {
+      stokById.set(String(s.id).trim(), s);
+    }
+    const nm = String(s.nama_barang ?? s.nama ?? '').trim().toUpperCase();
+    if (nm && !stokByName.has(nm)) {
+      stokByName.set(nm, s);
+    }
+  });
+
+  pelangganRows.forEach((p) => {
+    if (!p || typeof p !== 'object') return;
+    const nm = String(p.nama || '').trim().toUpperCase();
+    const w = String(p.warna || '').trim();
+    if (nm && w) warnaByName.set(nm, w);
+  });
+
+  if (piutangRows.length > 0) {
+    piutangPaidMap.clear();
+    registerPiutangRows(piutangRows);
+  }
+
+  return { stokById, stokByName, warnaByName, piutangPaidMap };
+}
+
+function _rxResolveWarnaPelanggan(namaPelanggan, warnaByName, fallbackRowWarna) {
+  const isValidColor = (c) => /^#[0-9a-f]{3,8}$/i.test(c) || /^[a-z]+$/i.test(c);
+  const raw = String(namaPelanggan || '').trim();
+  if (raw && raw !== '-') {
+    const rawUp = raw.toUpperCase();
+    if (warnaByName.has(rawUp)) {
+      const c = String(warnaByName.get(rawUp) || '').trim();
+      if (isValidColor(c)) return c;
+    }
+    const strippedUp = raw.replace(/\s*\([A-Z0-9]{1,3}\)\s*$/i, '').trim().toUpperCase();
+    if (strippedUp && warnaByName.has(strippedUp)) {
+      const c = String(warnaByName.get(strippedUp) || '').trim();
+      if (isValidColor(c)) return c;
+    }
+  }
+  const fb = String(fallbackRowWarna || '').trim();
+  return isValidColor(fb) ? fb : '#FFFFFF';
+}
+
+function _rxIsSourcePaid(s, piutangPaidMap) {
+  const trxIdUp = String(s?.trx_id || '').trim().toUpperCase();
+  if (trxIdUp && piutangPaidMap.has(trxIdUp)) {
+    const st = piutangPaidMap.get(trxIdUp);
+    if (st.anyUnpaid) return false;
+    if (st.anyPaid) return true;
+  }
+  const sisa = Number(s?.trx_sisa_total ?? s?.sisa_trx ?? 0);
+  if (sisa > 0) return false;
+  const rawStatus = String(s?.trx_status_raw || '').trim().toUpperCase();
+  if (rawStatus && /BELUM|PENDING|SEBAGIAN|CICIL|UNPAID|TERUTANG/.test(rawStatus)) return false;
+  return true;
+}
+
+// ============================================================================
+// KIRIM REKAPAN KE SPREADSHEET (KONTRAK doPost simpan_rekapan_harian_v2)
 // ============================================================================
 async function kirimRekapanKeSpreadsheet() {
-  const url = String((typeof getSetting === 'function' ? getSetting('apps_script_url', '') : '') || '').trim();
+  const rawCfgSheet = (typeof getSetting === 'function') ? getSetting('rekap_spreadsheet_config', {}) : {};
+  let cfgSheet = {};
+  if (rawCfgSheet && typeof rawCfgSheet === 'object') {
+    cfgSheet = rawCfgSheet;
+  } else if (typeof rawCfgSheet === 'string') {
+    try { cfgSheet = JSON.parse(rawCfgSheet) || {}; } catch (_) { cfgSheet = {}; }
+  }
+
+  const urlCfg = String(cfgSheet.script_url || '').trim();
+  const urlLegacy = String((typeof getSetting === 'function' ? getSetting('apps_script_url', '') : '') || '').trim();
+  const url = /^https?:\/\//i.test(urlCfg) ? urlCfg : urlLegacy;
+  const actionName = String(cfgSheet.action || 'simpan_rekapan_harian_v2').trim() || 'simpan_rekapan_harian_v2';
+  const ketBelumBayar = String(cfgSheet.ket_belum_bayar || 'Belum Bayar').trim() || 'Belum Bayar';
+
   if (!url || !/^https?:\/\//i.test(url)) {
-    const msg = 'URL Apps Script belum dikonfigurasi. Isi key "apps_script_url" pada tabel app_settings di Supabase terlebih dahulu.';
+    const msg = 'URL Apps Script belum dikonfigurasi. Isi "rekap_spreadsheet_config.script_url" atau "apps_script_url" pada tabel app_settings di Supabase terlebih dahulu.';
     if (window.Swal) {
       await window.Swal.fire({ icon: 'warning', title: 'Konfigurasi Belum Lengkap', text: msg, confirmButtonColor: '#2563eb' });
     } else {
@@ -1684,13 +1915,95 @@ async function kirimRekapanKeSpreadsheet() {
     return false;
   }
 
+  const previewGroups = buildGroupedRekapanGroups(rows, { useEditedPrices: true });
+  const previewEntries = [];
+  const invalidDates = [];
+  const dateSet = new Set();
+
+  previewGroups.forEach((g) => {
+    g.items.forEach((it) => {
+      const isoDate = _rxToIsoDateStandard(it.dateKey || g.dateKey) || _rxToIsoDateStandard(it.tgl_label || g.tgl_label);
+      if (!isoDate) {
+        invalidDates.push(String(it.tgl_label || g.tgl_label || '-'));
+        return;
+      }
+      dateSet.add(isoDate);
+      previewEntries.push({ g, it, isoDate });
+    });
+  });
+
+  if (!previewEntries.length) {
+    _rxToast('error', `Tanggal transaksi tidak valid untuk dikirim (${invalidDates.slice(0, 3).join(', ')}).`);
+    return false;
+  }
+
+  // Urutkan kronologis per tanggal, lalu pelanggan A-Z, barang A-Z, harga naik
+  previewEntries.sort((a, b) => {
+    if (a.isoDate !== b.isoDate) return a.isoDate.localeCompare(b.isoDate);
+    const pc = String(a.g.pelanggan || '').localeCompare(String(b.g.pelanggan || ''), 'id', { sensitivity: 'base' });
+    if (pc !== 0) return pc;
+    const bc = String(a.it.nama_barang || '').localeCompare(String(b.it.nama_barang || ''), 'id', { sensitivity: 'base' });
+    if (bc !== 0) return bc;
+    return Number(a.it.harga_asli ?? a.it.harga ?? 0) - Number(b.it.harga_asli ?? b.it.harga ?? 0);
+  });
+
+  const sortedDates = Array.from(dateSet).sort();
+  const totalQty = previewEntries.reduce((s, e) => s + Number(e.it.qty || 0), 0);
+  const totalOmset = previewEntries.reduce((s, e) => s + Number(e.it.subtotal || 0), 0);
   const shop = _rxGetActiveShop();
-  const totalQty = rows.reduce((s, r) => s + Number(r.qty || 0), 0);
-  const totalOmset = rows.reduce((s, r) => s + Number(r.subtotal || 0), 0);
   const periodLabel = _rxGetPeriodLabel();
+
+  // Deteksi filter cabang / kata kunci / lokal aktif untuk peringatan timpa tanggal
+  const activeFilters = [];
+  const isBranchFiltered = Boolean(
+    (shop && !shop.is_admin && shop.kode && String(shop.kode).toLowerCase() !== 'administrator') ||
+    (typeof _riwayatState !== 'undefined' && _riwayatState && (
+      (_riwayatState.filterToko && !['all', 'semua', ''].includes(String(_riwayatState.filterToko).toLowerCase())) ||
+      (_riwayatState.shopFilter && !['all', 'semua', ''].includes(String(_riwayatState.shopFilter).toLowerCase()))
+    ))
+  );
+  if (isBranchFiltered) {
+    activeFilters.push(`Cabang: ${shop?.label_tampil || shop?.nama || shop?.kode || 'Terfilter'}`);
+  }
+  const kwRekapan = String(_rekapanState.filterKeyword || '').trim();
+  if (kwRekapan) activeFilters.push(`Kata kunci rekapan: "${kwRekapan}"`);
+  if (_rekapanState.filterTokoOnly) activeFilters.push('Filter khusus pelanggan toko');
+
+  if (typeof _riwayatState !== 'undefined' && _riwayatState) {
+    const kwRiwayat = String(_riwayatState.searchQuery || _riwayatState.keyword || _riwayatState.filterKeyword || _riwayatState.search || '').trim();
+    if (kwRiwayat) activeFilters.push(`Kata kunci riwayat: "${kwRiwayat}"`);
+    const fKat = String(_riwayatState.filterKategori || '').trim();
+    if (fKat && !['all', 'semua'].includes(fKat.toLowerCase())) activeFilters.push(`Kategori: ${fKat}`);
+    const fMet = String(_riwayatState.filterMetode || '').trim();
+    if (fMet && !['all', 'semua'].includes(fMet.toLowerCase())) activeFilters.push(`Metode: ${fMet}`);
+    const fPel = String(_riwayatState.filterPelanggan || '').trim();
+    if (fPel && !['all', 'semua'].includes(fPel.toLowerCase())) activeFilters.push(`Pelanggan: ${fPel}`);
+  }
+
+  try {
+    const unfilteredCount = getProcessedRekapanRows(null, { ignoreLocalFilter: true, noCache: true }).length;
+    if (rows.length < unfilteredCount && activeFilters.length === 0) {
+      activeFilters.push(`Filter lokal aktif (${rows.length}/${unfilteredCount} baris)`);
+    }
+  } catch (_) {}
+
+  const datePreviewText = sortedDates.length > 5
+    ? `${sortedDates.slice(0, 4).join(', ')}, ... (+${sortedDates.length - 4} tanggal lain)`
+    : sortedDates.join(', ');
 
   let hostLabel = url;
   try { hostLabel = new URL(url).hostname; } catch (_) {}
+
+  const filterWarningHtml = activeFilters.length > 0
+    ? [
+        '<div class="text-left text-[11px] leading-relaxed bg-rose-50 text-rose-800 p-3 rounded-xl border border-rose-300 mt-2.5">',
+        '  <p class="font-extrabold text-rose-700 mb-1">&#9888; PERINGATAN: Filter Aktif!</p>',
+        `  <p>Filter aktif: <b>${_rxEsc(activeFilters.join(' | '))}</b></p>`,
+        '  <p class="mt-1">Apps Script akan <b>menghapus &amp; menimpa seluruh baris lama</b> pada tanggal yang sama di Sheet <b>Rekapan Harian</b>, termasuk transaksi lain yang sedang tersembunyi oleh filter.</p>',
+        `  <p class="font-mono font-bold text-rose-900 mt-1">Tanggal tertimpa: ${_rxEsc(datePreviewText)}</p>`,
+        '</div>'
+      ].join('\n')
+    : '';
 
   if (window.Swal && typeof window.Swal.fire === 'function') {
     const confirmRes = await window.Swal.fire({
@@ -1699,68 +2012,116 @@ async function kirimRekapanKeSpreadsheet() {
         '<div class="text-left text-xs space-y-1.5 bg-slate-50 p-3.5 rounded-xl border border-slate-200 mt-2">',
         `  <p>Cabang: <b>${_rxEsc(shop?.label_tampil || 'Semua')}</b></p>`,
         `  <p>Periode: <b>${_rxEsc(periodLabel)}</b></p>`,
-        `  <p>Total Item: <b>${rows.length} baris (${totalQty} qty)</b></p>`,
-        `  <p>Total Omset: <b class="text-emerald-700">${_rxEsc(_rxRp(totalOmset))}</b></p>`,
+        `  <p>Mode Kirim: <b>Grouped (${previewEntries.length} baris dari ${rows.length} item)</b></p>`,
+        `  <p>Tanggal: <b class="font-mono text-[11px]">${_rxEsc(datePreviewText)}</b> (${sortedDates.length} hari)</p>`,
+        `  <p>Total Qty / Omset: <b>${totalQty} qty</b> / <b class="text-emerald-700">${_rxEsc(_rxRp(totalOmset))}</b></p>`,
         `  <p>Tujuan: <span class="font-mono text-[11px]">${_rxEsc(hostLabel)}</span></p>`,
-        '</div>'
+        '</div>',
+        filterWarningHtml
       ].join('\n'),
-      icon: 'question',
+      icon: activeFilters.length > 0 ? 'warning' : 'question',
       showCancelButton: true,
-      confirmButtonText: 'Kirim Sekarang',
+      confirmButtonText: activeFilters.length > 0 ? 'Tetap Kirim & Timpa' : 'Kirim Sekarang',
       cancelButtonText: 'Batal',
-      confirmButtonColor: '#0d9488',
+      confirmButtonColor: activeFilters.length > 0 ? '#dc2626' : '#0d9488',
       customClass: { popup: 'rounded-3xl' }
     });
     if (!confirmRes.isConfirmed) return false;
   }
 
-  const groupedForSheet = buildGroupedRekapanGroups(rows, { useEditedPrices: true });
-  const payload = {
-    action: 'sync_rekapan',
-    source: 'kasir-modern',
-    view_mode: _rekapanState.viewMode || 'grouped',
-    sent_at: new Date().toISOString(),
-    toko_kode: shop?.kode || null,
-    toko_nama: shop?.label_tampil || shop?.nama || '',
-    periode: periodLabel,
-    date_start: (typeof _riwayatState !== 'undefined') ? _riwayatState.dateStart : '',
-    date_end: (typeof _riwayatState !== 'undefined') ? _riwayatState.dateEnd : '',
-    total_baris: rows.length,
-    total_grup: groupedForSheet.length,
-    total_qty: totalQty,
-    total_omset: totalOmset,
-    rows: rows.map((r) => ({
-      trx_id: r.trx_id,
-      waktu: r.waktu,
-      tanggal: r.tgl_label,
-      pelanggan: r.pelanggan,
-      invoice: r.invoice || '',
-      is_toko: r.is_toko,
-      kode_toko: r.kode_toko,
-      nama_barang: r.nama_barang,
-      kategori: r.kategori,
-      qty: r.qty,
-      harga: r.harga,
-      subtotal: r.subtotal,
-      metode: r.metode,
-      toko: r.toko_nama
-    })),
-    grouped_rows: groupedForSheet.flatMap((g) =>
-      g.items.map((it, idx) => ({
-        tanggal: idx === 0 ? g.tgl_label : '',
-        pelanggan: idx === 0 ? g.pelanggan : '',
-        invoice: it.invoices.join(', '),
-        nama_barang: it.nama_barang,
-        harga: it.harga_asli,
-        qty: it.qty,
-        subtotal: it.subtotal,
-        total_omset: idx === 0 ? g.totalOmset : ''
-      }))
-    )
-  };
-
-  if (typeof showLoading === 'function') showLoading('Mengirim ke Spreadsheet...');
+  let payload = null;
+  if (typeof showLoading === 'function') showLoading('Menyiapkan & mengirim data ke Spreadsheet...');
   try {
+    const { stokById, stokByName, warnaByName, piutangPaidMap } = await _rxLoadGasLookupMaps();
+
+    const dailyOmsetMap = new Map();
+    previewEntries.forEach((entry) => {
+      const sub = Math.round(Number(entry.it.subtotal || 0));
+      dailyOmsetMap.set(entry.isoDate, (dailyOmsetMap.get(entry.isoDate) || 0) + sub);
+    });
+
+    const items = previewEntries.map((entry) => {
+      const { g, it, isoDate } = entry;
+      const sources = Array.isArray(it.sources) ? it.sources : [];
+      const namaBarang = String(it.nama_barang || '-').trim().toUpperCase();
+
+      let stokRow = null;
+      for (const s of sources) {
+        if (s && s.stok_id !== undefined && s.stok_id !== null && String(s.stok_id).trim() !== '') {
+          const found = stokById.get(String(s.stok_id).trim());
+          if (found) { stokRow = found; break; }
+        }
+      }
+      if (!stokRow) {
+        stokRow = stokByName.get(namaBarang) || null;
+      }
+
+      const rawReseller = Number(stokRow?.harga_jual_reseller ?? 0);
+      const hargaReseller = (Number.isFinite(rawReseller) && rawReseller >= 0) ? Math.round(rawReseller) : 0;
+
+      const qty = Number(it.qty || 0);
+      const subtotal = Math.round(Number(it.subtotal || 0));
+      let hargaJual = Number(it.harga_asli ?? it.harga ?? 0);
+      if (sources.length > 0) {
+        const effPrices = sources.map((s) => {
+          const ed = _rekapanState.editedPrices.get(s.rowKey);
+          return ed ? Number(ed.newPrice) : Number(s.harga ?? it.harga_asli ?? 0);
+        });
+        const uniqueEff = Array.from(new Set(effPrices.map((v) => Math.round(v))));
+        if (uniqueEff.length === 1) {
+          hargaJual = uniqueEff[0];
+        } else if (qty > 0) {
+          hargaJual = Math.round(subtotal / qty);
+        }
+      }
+      if (!Number.isFinite(hargaJual) || hargaJual < 0) hargaJual = 0;
+
+      let lot = String(it.kategori || '').trim().toUpperCase();
+      if (!lot || lot === 'PENJUALAN') {
+        lot = String(stokRow?.kategori || '').trim().toUpperCase();
+      }
+
+      const trxIdList = [];
+      const trxIdSeen = new Set();
+      sources.forEach((s) => {
+        const tid = String(s?.trx_id || '').trim();
+        if (tid && !trxIdSeen.has(tid)) {
+          trxIdSeen.add(tid);
+          trxIdList.push(tid);
+        }
+      });
+
+      const invoiceJoined = Array.isArray(it.invoices) ? it.invoices.filter(Boolean).join(', ') : '';
+
+      const allPaid = sources.length > 0 ? sources.every((s) => _rxIsSourcePaid(s, piutangPaidMap)) : true;
+      const ketBayar = allPaid ? 'Lunas' : ketBelumBayar;
+
+      const fallbackWarna = sources.find((s) => s && s.warna_pelanggan)?.warna_pelanggan || '';
+      const warnaPelanggan = _rxResolveWarnaPelanggan(g.pelanggan, warnaByName, fallbackWarna);
+
+      return {
+        tanggal_standar: isoDate,
+        tanggal: it.tgl_label || g.tgl_label || isoDate,
+        total_omset_harian: Math.round(dailyOmsetMap.get(isoDate) || 0),
+        barang: namaBarang,
+        harga_reseller: hargaReseller,
+        harga_jual: Math.round(hargaJual),
+        qty,
+        subtotal,
+        kategori: lot,
+        ketBayar,
+        pelanggan: g.pelanggan || '-',
+        invoice: invoiceJoined,
+        id_transaksi: trxIdList.join(', '),
+        warna_pelanggan: warnaPelanggan
+      };
+    });
+
+    payload = {
+      action: actionName,
+      items
+    };
+
     // text/plain menghindari CORS preflight OPTIONS pada Google Apps Script Web App
     const response = await fetch(url, {
       method: 'POST',
@@ -1777,16 +2138,18 @@ async function kirimRekapanKeSpreadsheet() {
 
     let parsed = null;
     try { parsed = resultText ? JSON.parse(resultText) : null; } catch (_) {}
-    if (parsed && parsed.success === false) {
+    if (!parsed && /<html|<!doctype/i.test(resultText)) {
+      throw new Error('Respons server bukan JSON (cek izin Deploy Apps Script: Anyone / Siapa saja).');
+    }
+    if (parsed && (parsed.status === 'error' || parsed.success === false)) {
       throw new Error(parsed.message || parsed.error || 'Apps Script menolak permintaan.');
     }
 
-    _rxToast('success', parsed?.message || `Rekapan (${rows.length} baris) berhasil dikirim ke Spreadsheet!`);
+    _rxToast('success', parsed?.message || `Rekapan (${items.length} baris grup, ${sortedDates.length} tanggal) berhasil dikirim ke Spreadsheet!`);
     return parsed || true;
   } catch (err) {
     console.warn('[rekapan-export] kirimRekapanKeSpreadsheet error:', err);
-    // Fallback mode no-cors bila browser memblokir pembacaan respons Apps Script
-    if (err instanceof TypeError && window.Swal) {
+    if (err instanceof TypeError && payload && window.Swal) {
       const retry = await window.Swal.fire({
         icon: 'info',
         title: 'Kirim Tanpa Balasan CORS?',
@@ -1798,17 +2161,22 @@ async function kirimRekapanKeSpreadsheet() {
         customClass: { popup: 'rounded-3xl' }
       });
       if (retry.isConfirmed) {
-        await fetch(url, {
-          method: 'POST',
-          mode: 'no-cors',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify(payload)
-        });
-        _rxToast('info', 'Permintaan dikirim (no-cors). Cek Spreadsheet untuk memverifikasi.');
-        return true;
+        try {
+          await fetch(url, {
+            method: 'POST',
+            mode: 'no-cors',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify(payload)
+          });
+          _rxToast('info', 'Permintaan dikirim (no-cors). Cek Spreadsheet untuk memverifikasi.');
+          return true;
+        } catch (retryErr) {
+          _rxToast('error', `Gagal kirim ulang (no-cors): ${retryErr.message}`, 4500);
+          return false;
+        }
       }
     } else {
-      _rxToast('error', `Gagal kirim ke Spreadsheet: ${err.message}`, 4000);
+      _rxToast('error', `Gagal kirim ke Spreadsheet: ${err.message}`, 4500);
     }
     return false;
   } finally {
