@@ -457,7 +457,7 @@ function initRiwayatStructure(options = {}) {
     { key: 'ringkasan', label: 'Ringkasan', icon: 'pie-chart' },
     { key: 'omset', label: 'Omset', icon: 'trending-up' },
     { key: 'rincian', label: 'Rincian Lengkap', icon: 'file-text' },
-    { key: 'rekapan', label: 'Rekapan Barang', icon: 'package' }
+    { key: 'rekapan', label: 'Rekapan Penjualan', icon: 'package' }
   ];
 
   const modeTabsHtml = modes.map((m) => {
