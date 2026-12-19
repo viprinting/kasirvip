@@ -551,7 +551,7 @@ async function kunciHargaKhususToko(stokId, hargaBaru, kodeTokoOverride = null, 
 }
 
 // ============================================================================
-// SCANNER QR CODE / KODE 2D RESI (html5-qrcode)
+// SCANNER QR / KODE 2D & BARCODE 1D RESI (html5-qrcode)
 // ============================================================================
 function _playScannerBeep() {
   try {
@@ -573,27 +573,238 @@ function _playScannerBeep() {
   } catch (_) {}
 }
 
-function _get2DFormatsToSupport(cfg) {
+const _SCANNER_MODE_STORAGE_KEY = 'kasirvip_scanner_mode';
+const _DEFAULT_2D_FORMATS = ['QR_CODE', 'DATA_MATRIX', 'PDF_417', 'AZTEC'];
+const _DEFAULT_1D_FORMATS = [
+  'CODE_128', 'CODE_39', 'CODE_93',
+  'EAN_13', 'EAN_8', 'UPC_A', 'UPC_E',
+  'ITF', 'CODABAR'
+];
+const _SCANNER_FORMAT_LABELS = {
+  QR_CODE: 'QR Code',
+  DATA_MATRIX: 'Data Matrix',
+  PDF_417: 'PDF417',
+  AZTEC: 'Aztec',
+  MAXICODE: 'MaxiCode',
+  CODE_128: 'Code 128',
+  CODE_39: 'Code 39',
+  CODE_93: 'Code 93',
+  EAN_13: 'EAN-13',
+  EAN_8: 'EAN-8',
+  UPC_A: 'UPC-A',
+  UPC_E: 'UPC-E',
+  ITF: 'ITF',
+  CODABAR: 'Codabar',
+  RSS_14: 'RSS-14',
+  RSS_EXPANDED: 'RSS Expanded'
+};
+
+let _scannerMode = '2d';
+let _scannerSwitching = false;
+
+function _normalizeScannerMode(mode) {
+  return String(mode || '').trim().toLowerCase() === '1d' ? '1d' : '2d';
+}
+
+function _getSavedScannerMode(cfg = {}) {
+  try {
+    const saved = localStorage.getItem(_SCANNER_MODE_STORAGE_KEY);
+    if (saved === '1d' || saved === '2d') return saved;
+  } catch (_) {}
+  const def = String(cfg?.default_mode || '').trim().toLowerCase();
+  return def === '1d' ? '1d' : '2d';
+}
+
+function _saveScannerMode(mode) {
+  try {
+    localStorage.setItem(_SCANNER_MODE_STORAGE_KEY, _normalizeScannerMode(mode));
+  } catch (_) {}
+}
+
+function _getFormatsForMode(mode, cfg = {}) {
   const F = (typeof window !== 'undefined' && window.Html5QrcodeSupportedFormats)
     ? window.Html5QrcodeSupportedFormats
     : null;
-  if (!F) return [];
+  const normalizedMode = _normalizeScannerMode(mode);
 
-  const allowed = Array.isArray(cfg?.formats) && cfg.formats.length
-    ? cfg.formats.map((x) => String(x || '').trim().toUpperCase()).filter(Boolean)
-    : ['QR_CODE', 'DATA_MATRIX', 'PDF_417', 'AZTEC'];
+  let names;
+  if (normalizedMode === '1d') {
+    names = Array.isArray(cfg?.formats_1d) && cfg.formats_1d.length
+      ? cfg.formats_1d
+      : _DEFAULT_1D_FORMATS;
+  } else {
+    if (Array.isArray(cfg?.formats_2d) && cfg.formats_2d.length) {
+      names = cfg.formats_2d;
+    } else if (Array.isArray(cfg?.formats) && cfg.formats.length) {
+      const only2D = cfg.formats
+        .map((x) => String(x || '').trim().toUpperCase())
+        .filter((x) => _DEFAULT_2D_FORMATS.includes(x) || x === 'MAXICODE');
+      names = only2D.length ? only2D : _DEFAULT_2D_FORMATS;
+    } else {
+      names = _DEFAULT_2D_FORMATS;
+    }
+  }
 
-  return allowed
-    .map((name) => F[name])
-    .filter((val) => val !== undefined);
+  const cleanNames = Array.from(new Set(
+    names.map((x) => String(x || '').trim().toUpperCase()).filter(Boolean)
+  ));
+
+  const values = F
+    ? cleanNames.map((n) => F[n]).filter((val) => val !== undefined)
+    : [];
+  const activeNames = F
+    ? cleanNames.filter((n) => F[n] !== undefined)
+    : cleanNames;
+
+  return { names: activeNames, values };
 }
 
-async function bukaScanner(onSuccessCallback = null, targetInputId = null) {
+function _getScannerModeMeta(mode, cfg = {}) {
+  const normalizedMode = _normalizeScannerMode(mode);
+  const { names } = _getFormatsForMode(normalizedMode, cfg);
+  const labels = names.map((n) => _SCANNER_FORMAT_LABELS[n] || n.replace(/_/g, ' '));
+  const hintList = labels.length ? labels.join(', ') : '-';
+
+  if (normalizedMode === '1d') {
+    return {
+      mode: '1d',
+      shortLabel: '1D',
+      icon: 'barcode',
+      title: 'Arahkan Kamera ke Barcode 1D',
+      subtitle: 'Posisikan garis barcode mendatar di dalam kotak. Pastikan pencahayaan cukup.',
+      hint: `Format 1D aktif: ${hintList}`
+    };
+  }
+  return {
+    mode: '2d',
+    shortLabel: '2D',
+    icon: 'qr-code',
+    title: 'Arahkan Kamera ke QR Code / Kode 2D',
+    subtitle: 'Posisikan QR Code, Data Matrix, PDF417, atau Aztec di dalam kotak. Pastikan pencahayaan cukup.',
+    hint: `Format 2D aktif: ${hintList}`
+  };
+}
+
+function _ensureScannerModeUI(modal, readerEl) {
+  if (!modal || !readerEl || !readerEl.parentNode) return null;
+  let bar = document.getElementById('scanner-mode-switcher');
+  if (bar) return bar;
+
+  bar = document.createElement('div');
+  bar.id = 'scanner-mode-switcher';
+  bar.className = 'w-full bg-slate-50 border-y border-slate-200 px-3 py-2.5';
+  bar.innerHTML = `
+    <div class="grid grid-cols-2 gap-2">
+      <button type="button" id="scanner-mode-btn-2d" onclick="switchScannerMode('2d')"
+        class="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold border transition-all active:scale-95">
+        <i data-lucide="qr-code" class="w-4 h-4 shrink-0"></i>
+        <span>QR / Kode 2D</span>
+      </button>
+      <button type="button" id="scanner-mode-btn-1d" onclick="switchScannerMode('1d')"
+        class="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold border transition-all active:scale-95">
+        <i data-lucide="barcode" class="w-4 h-4 shrink-0"></i>
+        <span>Barcode 1D</span>
+      </button>
+    </div>
+    <p id="scanner-mode-hint" class="text-[10px] text-slate-500 text-center mt-1.5 leading-snug"></p>
+  `;
+  readerEl.parentNode.insertBefore(bar, readerEl);
+  if (typeof refreshIcons === 'function') refreshIcons(bar);
+  return bar;
+}
+
+function _updateScannerModeUI(mode, isBusy = false) {
+  const modal = document.getElementById('scanner-modal');
+  const readerEl = document.getElementById('reader');
+  if (!modal) return;
+
+  const cfg = (typeof getSetting === 'function') ? getSetting('scanner_config', {}) : {};
+  const meta = _getScannerModeMeta(mode, cfg);
+
+  if (readerEl) {
+    _ensureScannerModeUI(modal, readerEl);
+    readerEl.style.minHeight = meta.mode === '1d' ? '220px' : '300px';
+  }
+
+  const activeCls = 'flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold border transition-all active:scale-95 bg-blue-600 text-white border-blue-600 shadow-sm';
+  const idleCls = 'flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold border transition-all active:scale-95 bg-white text-slate-600 border-slate-200 hover:bg-slate-100';
+  const busyCls = isBusy ? ' opacity-60 pointer-events-none cursor-wait' : '';
+
+  const btn2d = document.getElementById('scanner-mode-btn-2d');
+  const btn1d = document.getElementById('scanner-mode-btn-1d');
+  if (btn2d) {
+    btn2d.className = (meta.mode === '2d' ? activeCls : idleCls) + busyCls;
+    btn2d.disabled = Boolean(isBusy);
+    btn2d.setAttribute('aria-pressed', String(meta.mode === '2d'));
+  }
+  if (btn1d) {
+    btn1d.className = (meta.mode === '1d' ? activeCls : idleCls) + busyCls;
+    btn1d.disabled = Boolean(isBusy);
+    btn1d.setAttribute('aria-pressed', String(meta.mode === '1d'));
+  }
+
+  const hintEl = document.getElementById('scanner-mode-hint');
+  if (hintEl) {
+    hintEl.textContent = isBusy
+      ? `Mengalihkan kamera ke mode ${meta.mode === '1d' ? 'Barcode 1D' : 'QR / Kode 2D'}...`
+      : meta.hint;
+  }
+
+  const titleEl = modal.querySelector('h2, h3, h4');
+  if (titleEl && /arahkan kamera|qr code|kode 2d|barcode/i.test(titleEl.textContent || '')) {
+    titleEl.textContent = meta.title;
+  }
+  const subEl = Array.from(modal.querySelectorAll('p')).find(
+    (p) => p.id !== 'scanner-mode-hint' && /posisikan|kamera belakang|pencahayaan|data matrix|barcode/i.test(p.textContent || '')
+  );
+  if (subEl) {
+    subEl.textContent = meta.subtitle;
+  }
+
+  const headerIcon = Array.from(
+    modal.querySelectorAll('[data-lucide="qr-code"], [data-lucide="barcode"], [data-lucide="scan-line"], svg.lucide-qr-code, svg.lucide-barcode, svg.lucide-scan-line')
+  ).find((el) => !el.closest('button') && !el.closest('#scanner-mode-switcher'));
+  if (headerIcon) {
+    headerIcon.outerHTML = `<i data-lucide="${meta.icon}" class="w-5 h-5 text-blue-600"></i>`;
+    if (typeof refreshIcons === 'function') refreshIcons(modal);
+  }
+}
+
+async function switchScannerMode(nextMode) {
+  const targetMode = _normalizeScannerMode(nextMode);
+  if (_scannerSwitching || _scannerStarting) return;
+  if (targetMode === _scannerMode && html5QrcodeScanner) return;
+
+  const savedCb = _scannerCallback;
+  const savedTarget = _scannerTargetInputId;
+  _scannerSwitching = true;
+  _saveScannerMode(targetMode);
+  _updateScannerModeUI(targetMode, true);
+
+  try {
+    if (html5QrcodeScanner) {
+      await tutupScanner(true);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    await bukaScanner(savedCb, savedTarget, targetMode);
+  } finally {
+    _scannerSwitching = false;
+    _updateScannerModeUI(_scannerMode, false);
+  }
+}
+window.switchScannerMode = switchScannerMode;
+
+async function bukaScanner(onSuccessCallback = null, targetInputId = null, modeOverride = null) {
   if (_scannerStarting) return;
   if (typeof window === 'undefined' || typeof window.Html5Qrcode === 'undefined') {
-    if (typeof toast === 'function') toast('error', 'Library scanner QR Code / Kode 2D belum termuat.');
+    if (typeof toast === 'function') toast('error', 'Library scanner QR Code / Barcode belum termuat.');
     return;
   }
+
+  const cfg = (typeof getSetting === 'function') ? getSetting('scanner_config', {}) : {};
+  const activeMode = _normalizeScannerMode(modeOverride || _getSavedScannerMode(cfg));
+  _scannerMode = activeMode;
+  if (modeOverride === '1d' || modeOverride === '2d') _saveScannerMode(activeMode);
 
   _scannerCallback = (typeof onSuccessCallback === 'function') ? onSuccessCallback : null;
   _scannerTargetInputId = (typeof targetInputId === 'string' && targetInputId.trim()) ? targetInputId.trim() : null;
@@ -606,20 +817,41 @@ async function bukaScanner(onSuccessCallback = null, targetInputId = null) {
   modal.style.display = 'flex';
   activeModal = 'scanner-modal';
   _scannerStarting = true;
+
+  _ensureScannerModeUI(modal, readerEl);
+  _updateScannerModeUI(activeMode, true);
   if (typeof refreshIcons === 'function') refreshIcons(modal);
 
-  const cfg = (typeof getSetting === 'function') ? getSetting('scanner_config', {}) : {};
-  const fps = Number(cfg.fps || 12);
-  const aspectRatio = Number(cfg.aspect_ratio || 1.0);
+  const fps = activeMode === '1d'
+    ? Number(cfg.fps_1d || cfg.fps || 15)
+    : Number(cfg.fps || 12);
+  const aspectRatio = activeMode === '1d'
+    ? Number(cfg.aspect_ratio_1d || 1.5)
+    : Number(cfg.aspect_ratio || 1.0);
   const facingMode = String(cfg.facing_mode || 'environment');
-  const formatsToSupport = _get2DFormatsToSupport(cfg);
+  const { values: formatsToSupport } = _getFormatsForMode(activeMode, cfg);
 
-  const qrbox2D = (viewfinderWidth, viewfinderHeight) => {
-    const minEdge = Math.min(viewfinderWidth || 300, viewfinderHeight || 300);
-    const maxAllowed = Math.max(50, minEdge - 16);
+  const qrboxFn = (viewfinderWidth, viewfinderHeight) => {
+    const vw = Number(viewfinderWidth || 300);
+    const vh = Number(viewfinderHeight || 300);
+    const maxW = Math.max(50, vw - 16);
+    const maxH = Math.max(50, vh - 16);
+
+    if (activeMode === '1d') {
+      const cfgW = Number(cfg.qrbox_1d_width || cfg.qrbox_width || 0);
+      const cfgH = Number(cfg.qrbox_1d_height || cfg.qrbox_height || 0);
+      const preferredW = cfgW > 0 ? cfgW : Math.round(vw * 0.88);
+      const preferredH = cfgH > 0 ? cfgH : Math.round(Math.min(136, Math.max(96, vh * 0.42)));
+      const width = Math.min(maxW, Math.max(Math.min(200, maxW), preferredW));
+      const height = Math.min(maxH, Math.max(Math.min(84, maxH), preferredH));
+      return { width, height };
+    }
+
+    const minEdge = Math.min(vw, vh);
+    const maxEdge = Math.max(50, minEdge - 16);
     const cfgSize = Number(cfg.qrbox_size || 0);
     const preferred = cfgSize > 0 ? cfgSize : Math.round(minEdge * 0.72);
-    const size = Math.min(maxAllowed, Math.max(Math.min(180, maxAllowed), Math.min(280, preferred)));
+    const size = Math.min(maxEdge, Math.max(Math.min(180, maxEdge), Math.min(280, preferred)));
     return { width: size, height: size };
   };
 
@@ -637,12 +869,17 @@ async function bukaScanner(onSuccessCallback = null, targetInputId = null) {
       { facingMode },
       {
         fps,
-        qrbox: qrbox2D,
+        qrbox: qrboxFn,
         aspectRatio
       },
-      async (decodedText) => {
+      async (decodedText, decodedResult) => {
         const cleanCode = String(decodedText || '').trim();
         if (!cleanCode) return;
+
+        const formatName = decodedResult && decodedResult.result && decodedResult.result.format
+          ? String(decodedResult.result.format.formatName || '')
+          : '';
+        const modeUsed = _scannerMode;
 
         _playScannerBeep();
         const cb = _scannerCallback;
@@ -661,8 +898,11 @@ async function bukaScanner(onSuccessCallback = null, targetInputId = null) {
         if (typeof cb === 'function') {
           cb(cleanCode);
         }
-        window.dispatchEvent(new CustomEvent('barcodeScanned', { detail: { code: cleanCode } }));
-        if (typeof toast === 'function') toast('success', `Resi terbaca: ${cleanCode}`);
+        window.dispatchEvent(new CustomEvent('barcodeScanned', {
+          detail: { code: cleanCode, mode: modeUsed, format: formatName }
+        }));
+        const label = modeUsed === '1d' ? '1D' : '2D';
+        if (typeof toast === 'function') toast('success', `Resi terbaca (${label}): ${cleanCode}`);
       },
       () => {
         // Error decode per frame diabaikan agar scanner berjalan mulus
@@ -673,10 +913,11 @@ async function bukaScanner(onSuccessCallback = null, targetInputId = null) {
     await tutupScanner(false);
     const msg = /permission|notallowed/i.test(String(err))
       ? 'Izin kamera ditolak. Aktifkan akses kamera di pengaturan browser Anda.'
-      : 'Tidak dapat mengakses kamera perangkat untuk memindai QR Code / Kode 2D.';
+      : `Tidak dapat mengakses kamera untuk mode ${activeMode === '1d' ? 'Barcode 1D' : 'QR / Kode 2D'}.`;
     if (typeof toast === 'function') toast('error', msg, 3500);
   } finally {
     _scannerStarting = false;
+    _updateScannerModeUI(_scannerMode, false);
   }
 }
 async function tutupScanner(keepModalOpen = false) {
