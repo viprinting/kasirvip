@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // js/resi-pending.js
 // Alur Pending Resi E-Commerce -> Scan QR Code / Kode 2D / No. Pesanan -> Konfirmasi
 // Daftar Produk -> Muat ke Form Penjualan -> Kunci via confirm_resi_link.
@@ -202,6 +202,11 @@ function _updateResiPendingBadges(count) {
     el.textContent = n > 99 ? '99+' : String(n);
     el.classList.toggle('hidden', n <= 0);
   });
+}
+
+function _clearResiScanInput() {
+  const scanInput = document.getElementById('resi-scan-input');
+  if (scanInput) scanInput.value = '';
 }
 
 function mountResiScanBar() {
@@ -448,6 +453,7 @@ async function lookupAndPromptResi(rawCode) {
     const resi = data.resi || {};
     const dupTrx = await _checkResiAlreadyInTransaksi(resi.no_resi || cleanCode, resi.no_pesanan || '');
     if (dupTrx && resi.status !== 'CANCELLED') {
+      _clearResiScanInput();
       await Swal.fire({
         icon: 'warning',
         title: 'Resi Sudah Pernah Diinput',
@@ -461,6 +467,7 @@ async function lookupAndPromptResi(rawCode) {
         confirmButtonColor: '#2563eb'
       });
       _resiToast('warning', 'Resi sudah ada di transaksi ' + dupTrx.id + '.');
+      _clearResiScanInput();
       return false;
     }
 
@@ -479,6 +486,7 @@ async function lookupAndPromptResi(rawCode) {
     }
 
     if (!data.is_pending || resi.status === 'CONFIRMED' || resi.transaksi_id) {
+      _clearResiScanInput();
       if (window.Swal) {
         await window.Swal.fire({
           icon: 'warning',
@@ -497,6 +505,7 @@ async function lookupAndPromptResi(rawCode) {
       } else {
         _resiToast('warning', 'Resi sudah pernah dikonfirmasi (' + (resi.transaksi_id || 'CONFIRMED') + ').');
       }
+      _clearResiScanInput();
       return false;
     }
 
