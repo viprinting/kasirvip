@@ -625,7 +625,12 @@ function _openResiConfirmModal(lookupData) {
       qty: billedQty,
       unit_price: Math.round(unitPrice),
       had_decimal_qty: Math.abs(Number(it.billed_qty || 0) - billedQty) > 0.001,
-      search_query: ''
+      search_query: '',
+      alias_id: it.alias_id || null,
+      alias_auto_matched: Boolean(it.alias_auto_matched),
+      orig_stok_id: matchedStock ? matchedStock.id : null,
+      orig_qty_multiplier: Math.max(1, Math.round(mult)),
+      orig_unit_price: Math.round(unitPrice)
     };
   });
 
@@ -648,6 +653,7 @@ function _openResiConfirmModal(lookupData) {
       '</div>'
     ].join('\n');
   }
+  _renderResiAliasOptBar(resi);
 
   if (btnOwnPack) {
     btnOwnPack.classList.toggle('hidden', String(resi.account_type || '').toUpperCase() !== 'OWN');
@@ -855,6 +861,9 @@ function _renderResiConfirmItems() {
     const multBadge = it.qty_multiplier !== 1
       ? '<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 text-[9px] font-bold">x' + it.qty_multiplier + '</span>'
       : '';
+    const aliasBadge = (it.alias_auto_matched || it.alias_id)
+      ? '<span class="px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 text-[9px] font-bold" title="Terhubung ke kamus alias produk">Alias</span>'
+      : '';
 
     return [
       '<div id="resi-confirm-card-' + idx + '" class="p-3 rounded-xl border ' + cardCls + ' space-y-2.5">',
@@ -864,6 +873,7 @@ function _renderResiConfirmItems() {
       '      <div class="flex flex-wrap items-center gap-1 mt-1">',
       '        <span class="text-[10px] text-slate-500">Qty resi: <b>' + it.raw_qty + '</b></span>',
       '        ' + multBadge,
+      '        ' + aliasBadge,
       '        <span id="resi-item-status-' + idx + '" class="inline-flex flex-wrap items-center gap-1">' + statusBadge + '</span>',
       it.had_decimal_qty ? '        <span class="text-[10px] text-rose-600 font-bold">Qty dibulatkan</span>' : '',
       '      </div>',
@@ -1057,6 +1067,97 @@ function closeResiConfirmModal() {
 // ============================================================================
 // MUAT RESI KE FORM PENJUALAN & PENGUNCIAN TRANSAKSI
 // ============================================================================
+function _renderResiAliasOptBar(resi) {
+  const meta = document.getElementById('resi-confirm-meta');
+  if (!meta) return;
+  let bar = document.getElementById('resi-alias-opt-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'resi-alias-opt-bar';
+    meta.insertAdjacentElement('afterend', bar);
+  }
+
+  const platform = String(resi?.platform || 'SHOPEE').trim().toUpperCase() || 'SHOPEE';
+  const hasAcc = resi?.partner_account_id !== null && resi?.partner_account_id !== undefined && String(resi.partner_account_id).trim() !== '';
+  const shopLabel = String(resi?.shop_label || ('Akun #' + resi?.partner_account_id)).trim();
+
+  bar.className = 'mt-2 px-3 py-2 rounded-xl bg-violet-50/70 border border-violet-200 flex flex-wrap items-center justify-between gap-2';
+  bar.innerHTML = [
+    '<label for="resi-save-alias-toggle" class="flex items-center gap-2 text-[11px] font-bold text-violet-900 cursor-pointer select-none">',
+    '  <input type="checkbox" id="resi-save-alias-toggle" checked class="w-3.5 h-3.5 rounded accent-violet-600">',
+    '  <span>Simpan mapping ke Alias Produk otomatis</span>',
+    '</label>',
+    '<select id="resi-save-alias-scope" class="px-2 py-1 rounded-lg bg-white border border-violet-200 text-[10px] font-bold text-violet-900 outline-none">',
+    hasAcc ? '  <option value="account" selected>Khusus akun: ' + _resiEsc(shopLabel) + '</option>' : '',
+    '  <option value="global"' + (hasAcc ? '' : ' selected') + '>Global semua akun ' + _resiEsc(platform) + '</option>',
+    '</select>'
+  ].join('\n');
+}
+
+async function _saveLearnedAliasesForResi(resi, items, scope) {
+  const result = { saved: 0, updated: 0, failed: 0 };
+  if (!supabaseClient || !resi || !Array.isArray(items) || !items.length) return result;
+
+  const platform = String(resi.platform || 'SHOPEE').trim().toUpperCase() || 'SHOPEE';
+  const hasAcc = resi.partner_account_id !== null && resi.partner_account_id !== undefined && String(resi.partner_account_id).trim() !== '';
+  const usePartner = scope === 'account' && hasAcc;
+  const partnerAccId = usePartner ? Number(resi.partner_account_id) : null;
+
+  const jobs = [];
+  for (const it of items) {
+    const rawName = String(it.raw_product_name || '').trim();
+    if (!it.stok_id || !rawName || rawName === '-') continue;
+
+    const rawVariant = String(it.raw_variant || '').trim();
+    const rawQty = Math.max(1, Math.round(Number(it.raw_qty || 1)));
+    const curQty = Math.max(1, Math.round(Number(it.qty || rawQty)));
+    const prevMult = Math.max(1, Math.round(Number(it.orig_qty_multiplier || it.qty_multiplier || 1)));
+    const mult = (curQty % rawQty === 0)
+      ? Math.max(1, Math.round(curQty / rawQty))
+      : prevMult;
+    const unitPrice = Math.max(0, Math.round(Number(it.unit_price || 0)));
+    const origPrice = Math.max(0, Math.round(Number(it.orig_unit_price || 0)));
+
+    const mappingChanged = String(it.stok_id) !== String(it.orig_stok_id || '') || mult !== prevMult;
+    const priceChanged = usePartner && unitPrice > 0 && unitPrice !== origPrice;
+    const needsSave = !it.alias_id || mappingChanged || priceChanged;
+    if (!needsSave) continue;
+
+    const stockRef = String(it.stock_name || it.stok_id).trim();
+    const hargaTagih = (usePartner && unitPrice > 0) ? unitPrice : null;
+
+    jobs.push(
+      supabaseClient.rpc('upsert_partner_product_alias', {
+        p_platform: platform,
+        p_partner_account_id: partnerAccId,
+        p_alias_key: rawName,
+        p_alias_variant: rawVariant,
+        p_stock_ref: stockRef,
+        p_qty_multiplier: mult,
+        p_harga_tagih: hargaTagih,
+        p_resi_item_id: it.resi_item_id ? Number(it.resi_item_id) : null
+      }).then(({ data, error }) => {
+        if (error || !data || !data.ok) {
+          console.warn('[resi-pending] upsert_partner_product_alias gagal:', rawName, error?.message || data?.reason);
+          result.failed += 1;
+          return;
+        }
+        result.saved += 1;
+        if (data.updated) result.updated += 1;
+      }).catch((err) => {
+        console.warn('[resi-pending] upsert_partner_product_alias exception:', rawName, err);
+        result.failed += 1;
+      })
+    );
+  }
+
+  if (jobs.length) {
+    await Promise.all(jobs);
+    console.info('[resi-pending] auto-alias selesai:', { platform, scope: usePartner ? 'account' : 'global', partnerAccId, ...result });
+  }
+  return result;
+}
+
 async function applyPendingResiToForm() {
   const lookup = _resiState.currentLookup;
   if (!lookup || !lookup.resi) return false;
@@ -1080,6 +1181,13 @@ async function applyPendingResiToForm() {
     });
     if (!ask.isConfirmed) return false;
   }
+
+  const _aliasSaveToggle = document.getElementById('resi-save-alias-toggle');
+  const _aliasSaveScopeEl = document.getElementById('resi-save-alias-scope');
+  const _shouldSaveAlias = _aliasSaveToggle ? _aliasSaveToggle.checked : true;
+  const _aliasScope = _aliasSaveScopeEl ? _aliasSaveScopeEl.value : (resi.partner_account_id ? 'account' : 'global');
+  const _resiLearnSnap = { ...resi };
+  const _itemsLearnSnap = _resiState.editableItems.map((it) => ({ ...it }));
 
   closeResiConfirmModal();
 
@@ -1148,12 +1256,19 @@ async function applyPendingResiToForm() {
 
   mountResiScanBar();
 
+  let _aliasInfo = '';
+  if (_shouldSaveAlias) {
+    const _aliasRes = await _saveLearnedAliasesForResi(_resiLearnSnap, _itemsLearnSnap, _aliasScope);
+    if (_aliasRes.saved > 0) _aliasInfo += ' • ' + _aliasRes.saved + ' alias tersimpan';
+    if (_aliasRes.failed > 0) _aliasInfo += ' • ' + _aliasRes.failed + ' alias gagal';
+  }
+
   const hasZero = cartItems.some((c) => Number(c.harga || 0) <= 0);
   _resiToast(
     hasZero ? 'warning' : 'success',
-    hasZero
+    (hasZero
       ? 'Resi ' + resi.no_pesanan + ' dimuat. Lengkapi harga Rp 0 & cek metode bayar sebelum menyimpan.'
-      : cartItems.length + ' item dari resi ' + resi.no_pesanan + ' siap diproses.',
+      : cartItems.length + ' item dari resi ' + resi.no_pesanan + ' siap diproses.') + _aliasInfo,
     4000
   );
   return true;
