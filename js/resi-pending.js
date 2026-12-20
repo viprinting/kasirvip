@@ -16,7 +16,13 @@ const _resiState = {
   rtChannel: null,
   rtTimer: null,
   modalsMounted: false,
-  listenersBound: false
+  listenersBound: false,
+  recentlyConfirmedIds: new Map(),
+  listReqSeq: 0,
+  stockDropIdx: null,
+  stockDropActivePos: -1,
+  stockDropMatches: [],
+  stockDropBound: false
 };
 
 // ============================================================================
@@ -296,12 +302,39 @@ function clearLinkedPendingResi(options = {}) {
 // ============================================================================
 // AMBIL & TAMPILKAN DAFTAR PENDING RESI
 // ============================================================================
+function _isPendingListModalOpen() {
+  const modal = document.getElementById('modal-resi-pending-list');
+  return Boolean(modal && !modal.classList.contains('hidden'));
+}
+
+function _markPendingResiRemovedLocally(resiId) {
+  const idStr = String(resiId ?? '').trim();
+  if (!idStr) return;
+  const nowTs = Date.now();
+  for (const [k, exp] of _resiState.recentlyConfirmedIds.entries()) {
+    if (exp <= nowTs) _resiState.recentlyConfirmedIds.delete(k);
+  }
+  const alreadyMarked = _resiState.recentlyConfirmedIds.has(idStr);
+  _resiState.recentlyConfirmedIds.set(idStr, nowTs + 20000);
+
+  _resiState.pendingRows = (_resiState.pendingRows || []).filter((r) => String(r.id) !== idStr);
+  if (!alreadyMarked) {
+    _updateResiPendingBadges(Math.max(0, Number(_resiState.pendingCount || 0) - 1));
+  }
+  if (_isPendingListModalOpen()) {
+    renderPendingResiListRows(document.getElementById('resi-pending-search')?.value || '');
+  }
+}
+
 async function refreshResiPendingList(options = {}) {
   if (!supabaseClient) return _resiState.pendingRows;
   const limit = Number(options.limit || 50);
+  const reqSeq = (_resiState.listReqSeq || 0) + 1;
+  _resiState.listReqSeq = reqSeq;
 
   try {
     const { data, error } = await supabaseClient.rpc('list_pending_resi', { p_limit: limit });
+    if (reqSeq !== _resiState.listReqSeq) return _resiState.pendingRows;
     if (error) {
       console.warn('[resi-pending] list_pending_resi error:', error.message);
       if (options.showError) {
@@ -310,8 +343,17 @@ async function refreshResiPendingList(options = {}) {
       return _resiState.pendingRows;
     }
 
-    const total = Number(data?.total_pending ?? 0);
-    const items = Array.isArray(data?.items) ? data.items : [];
+    const nowTs = Date.now();
+    for (const [k, exp] of _resiState.recentlyConfirmedIds.entries()) {
+      if (exp <= nowTs) _resiState.recentlyConfirmedIds.delete(k);
+    }
+
+    const rawItems = Array.isArray(data?.items) ? data.items : [];
+    const staleCount = rawItems.filter((r) => _resiState.recentlyConfirmedIds.has(String(r.id))).length;
+    const items = rawItems.filter((r) => !_resiState.recentlyConfirmedIds.has(String(r.id)));
+    const rawTotal = Number(data?.total_pending ?? rawItems.length);
+    const total = Math.max(0, rawTotal - staleCount);
+
     _resiState.pendingRows = items;
     _updateResiPendingBadges(total);
 
@@ -614,27 +656,171 @@ function _openResiConfirmModal(lookupData) {
   }
 }
 
-function _buildStockOptionsHtml(selectedId, queryText) {
-  const q = String(queryText || '').trim().toLowerCase();
-  const list = Array.isArray(productMaster) ? productMaster : [];
-  const filtered = list.filter((p) => {
-    if (!q) return true;
-    return String(p.nama_barang || '').toLowerCase().includes(q) || String(p.kategori || '').toLowerCase().includes(q);
-  }).slice(0, 120);
+function _ensureResiStockDropdown() {
+  let dd = document.getElementById('resi-stock-float-dropdown');
+  if (!dd) {
+    dd = document.createElement('div');
+    dd.id = 'resi-stock-float-dropdown';
+    dd.className = 'hidden fixed z-[1055] bg-white border border-slate-200 rounded-xl shadow-2xl max-h-56 overflow-y-auto custom-scrollbar divide-y divide-slate-100';
+    document.body.appendChild(dd);
+  }
+  if (!_resiState.stockDropBound) {
+    _resiState.stockDropBound = true;
+    document.addEventListener('pointerdown', (e) => {
+      if (_resiState.stockDropIdx === null) return;
+      const box = document.getElementById('resi-stock-float-dropdown');
+      const inp = document.getElementById('resi-item-stock-input-' + _resiState.stockDropIdx);
+      const clearBtn = document.getElementById('resi-item-stock-clear-' + _resiState.stockDropIdx);
+      if (box && box.contains(e.target)) return;
+      if (inp && inp.contains(e.target)) return;
+      if (clearBtn && clearBtn.contains(e.target)) return;
+      hideResiStockDropdown();
+    });
+    document.addEventListener('scroll', (e) => {
+      if (_resiState.stockDropIdx === null) return;
+      const box = document.getElementById('resi-stock-float-dropdown');
+      if (box && (e.target === box || (e.target && box.contains && box.contains(e.target)))) return;
+      _positionResiStockDropdown(_resiState.stockDropIdx);
+    }, true);
+    window.addEventListener('resize', () => {
+      if (_resiState.stockDropIdx !== null) _positionResiStockDropdown(_resiState.stockDropIdx);
+    });
+  }
+  return dd;
+}
 
-  if (selectedId !== null && selectedId !== undefined) {
-    const cur = list.find((p) => String(p.id) === String(selectedId));
-    if (cur && !filtered.some((p) => String(p.id) === String(selectedId))) {
-      filtered.unshift(cur);
+function hideResiStockDropdown() {
+  const dd = document.getElementById('resi-stock-float-dropdown');
+  if (dd) dd.classList.add('hidden');
+  _resiState.stockDropIdx = null;
+  _resiState.stockDropActivePos = -1;
+  _resiState.stockDropMatches = [];
+}
+
+function _positionResiStockDropdown(idx) {
+  const dd = document.getElementById('resi-stock-float-dropdown');
+  const inp = document.getElementById('resi-item-stock-input-' + idx);
+  if (!dd || !inp) return;
+  const rect = inp.getBoundingClientRect();
+  const scrollBox = document.getElementById('resi-confirm-items');
+  if (scrollBox) {
+    const br = scrollBox.getBoundingClientRect();
+    if (rect.bottom < br.top || rect.top > br.bottom) {
+      hideResiStockDropdown();
+      return;
     }
   }
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1024;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 768;
+  const maxDropH = 224;
+  const spaceBelow = vh - rect.bottom - 12;
+  const spaceAbove = rect.top - 12;
+  const openUp = spaceBelow < 160 && spaceAbove > spaceBelow;
+  const width = Math.min(Math.max(rect.width, 260), vw - 16);
+  const left = Math.max(8, Math.min(rect.left, vw - width - 8));
 
-  let html = '<option value="">-- Pilih barang stok --</option>';
-  html += filtered.map((p) => {
-    const sel = (selectedId !== null && String(p.id) === String(selectedId)) ? ' selected' : '';
-    return '<option value="' + _resiAttr(p.id) + '"' + sel + '>' + _resiEsc(p.nama_barang) + ' (Stok: ' + Number(p.sisa_stok || 0) + ')</option>';
-  }).join('');
-  return html;
+  dd.style.width = width + 'px';
+  dd.style.left = left + 'px';
+  if (openUp) {
+    dd.style.top = 'auto';
+    dd.style.bottom = Math.max(8, vh - rect.top + 4) + 'px';
+    dd.style.maxHeight = Math.max(110, Math.min(maxDropH, spaceAbove)) + 'px';
+  } else {
+    dd.style.bottom = 'auto';
+    dd.style.top = Math.max(8, rect.bottom + 4) + 'px';
+    dd.style.maxHeight = Math.max(110, Math.min(maxDropH, spaceBelow)) + 'px';
+  }
+}
+
+function _getMatchingStocks(queryText) {
+  const q = String(queryText || '').trim().toLowerCase();
+  const list = Array.isArray(productMaster) ? productMaster : [];
+  const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+  const matched = list.filter((p) => {
+    if (!tokens.length) return true;
+    const hay = (String(p.nama_barang || '') + ' ' + String(p.kategori || '')).toLowerCase();
+    return tokens.every((tk) => hay.includes(tk));
+  });
+  if (q) {
+    matched.sort((a, b) => {
+      const an = String(a.nama_barang || '').toLowerCase();
+      const bn = String(b.nama_barang || '').toLowerCase();
+      const aStarts = an.startsWith(q) ? 0 : 1;
+      const bStarts = bn.startsWith(q) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+      const aIdx = an.indexOf(q);
+      const bIdx = bn.indexOf(q);
+      if (aIdx !== bIdx) return (aIdx < 0 ? 9999 : aIdx) - (bIdx < 0 ? 9999 : bIdx);
+      return an.localeCompare(bn);
+    });
+  }
+  return matched.slice(0, 50);
+}
+
+function _renderResiStockDropdown(idx, queryText) {
+  const it = _resiState.editableItems[idx];
+  if (!it) return;
+  const dd = _ensureResiStockDropdown();
+  const matches = _getMatchingStocks(queryText);
+  _resiState.stockDropIdx = idx;
+  _resiState.stockDropMatches = matches;
+  _resiState.stockDropActivePos = matches.length ? 0 : -1;
+
+  if (!matches.length) {
+    dd.innerHTML = '<div class="px-3 py-3 text-xs text-slate-400 text-center">Barang stok tidak ditemukan.</div>';
+  } else {
+    dd.innerHTML = matches.map((p, pos) => {
+      const isSelected = it.stok_id !== null && String(p.id) === String(it.stok_id);
+      const sisa = Number(p.sisa_stok || 0);
+      const stockBadgeCls = sisa > 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700';
+      const rowCls = isSelected
+        ? 'bg-blue-50/90 hover:bg-blue-100'
+        : (pos === _resiState.stockDropActivePos ? 'bg-blue-50 ring-1 ring-inset ring-blue-300 hover:bg-blue-100' : 'bg-white hover:bg-blue-50');
+      return [
+        '<button type="button" data-resi-stock-pos="' + pos + '" onclick="selectResiConfirmStockByPos(' + idx + ', ' + pos + ')" class="w-full px-3 py-2 text-left transition-colors ' + rowCls + '">',
+        '  <div class="flex items-start justify-between gap-2">',
+        '    <span class="text-[11px] font-bold text-slate-800 uppercase leading-snug">' + _resiEsc(p.nama_barang) + '</span>',
+        '    <span class="px-1.5 py-0.5 rounded text-[9px] font-bold shrink-0 ' + stockBadgeCls + '">Stok: ' + sisa + '</span>',
+        '  </div>',
+        p.kategori ? '  <span class="block text-[9px] font-medium text-slate-400 mt-0.5 truncate">' + _resiEsc(p.kategori) + '</span>' : '',
+        '</button>'
+      ].join('\n');
+    }).join('\n');
+  }
+
+  dd.classList.remove('hidden');
+  _positionResiStockDropdown(idx);
+}
+
+function _getResiItemInputVal(it) {
+  return (it.search_query !== undefined && it.search_query !== '') ? it.search_query : (it.stock_name || '');
+}
+
+function _syncResiConfirmCardStatus(idx) {
+  const it = _resiState.editableItems[idx];
+  if (!it) return;
+  const mapped = Boolean(it.stok_id);
+  const card = document.getElementById('resi-confirm-card-' + idx);
+  if (card) {
+    card.classList.toggle('bg-white', mapped);
+    card.classList.toggle('border-slate-200', mapped);
+    card.classList.toggle('bg-amber-50/60', !mapped);
+    card.classList.toggle('border-amber-300', !mapped);
+  }
+  const statusEl = document.getElementById('resi-item-status-' + idx);
+  if (statusEl) {
+    const inputVal = _getResiItemInputVal(it);
+    const mismatchHint = (mapped && inputVal.trim().toLowerCase() !== String(it.stock_name || '').trim().toLowerCase())
+      ? '<span class="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[9px] font-bold">Terpilih: ' + _resiEsc(it.stock_name) + '</span>'
+      : '';
+    statusEl.innerHTML = mapped
+      ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[9px] font-bold">Stok: ' + Number(it.sisa_stok ?? 0) + '</span>' + mismatchHint
+      : '<span class="px-1.5 py-0.5 rounded bg-amber-200 text-amber-800 text-[9px] font-black uppercase">Belum Dipetakan</span>';
+  }
+  const clearBtn = document.getElementById('resi-item-stock-clear-' + idx);
+  if (clearBtn) {
+    clearBtn.classList.toggle('hidden', !_getResiItemInputVal(it) && !mapped);
+  }
 }
 
 function _renderResiConfirmItems() {
@@ -651,33 +837,43 @@ function _renderResiConfirmItems() {
     const mapped = Boolean(it.stok_id);
     const sub = Math.max(0, Number(it.qty || 0) * Number(it.unit_price || 0));
     const cardCls = mapped ? 'bg-white border-slate-200' : 'bg-amber-50/60 border-amber-300';
+    const inputVal = _getResiItemInputVal(it);
+    const mismatchHint = (mapped && inputVal.trim().toLowerCase() !== String(it.stock_name || '').trim().toLowerCase())
+      ? '<span class="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[9px] font-bold">Terpilih: ' + _resiEsc(it.stock_name) + '</span>'
+      : '';
     const statusBadge = mapped
-      ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[9px] font-bold">Stok: ' + Number(it.sisa_stok ?? 0) + '</span>'
+      ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[9px] font-bold">Stok: ' + Number(it.sisa_stok ?? 0) + '</span>' + mismatchHint
       : '<span class="px-1.5 py-0.5 rounded bg-amber-200 text-amber-800 text-[9px] font-black uppercase">Belum Dipetakan</span>';
     const multBadge = it.qty_multiplier !== 1
       ? '<span class="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 text-[9px] font-bold">x' + it.qty_multiplier + '</span>'
       : '';
 
     return [
-      '<div class="p-3 rounded-xl border ' + cardCls + ' space-y-2.5">',
+      '<div id="resi-confirm-card-' + idx + '" class="p-3 rounded-xl border ' + cardCls + ' space-y-2.5">',
       '  <div class="flex flex-wrap items-start justify-between gap-2">',
       '    <div class="min-w-0 flex-1">',
       '      <p class="text-xs font-bold text-slate-800 leading-snug">' + _resiEsc(it.raw_product_name) + (it.raw_variant ? ' <span class="text-slate-500 font-medium">/ ' + _resiEsc(it.raw_variant) + '</span>' : '') + '</p>',
       '      <div class="flex flex-wrap items-center gap-1 mt-1">',
       '        <span class="text-[10px] text-slate-500">Qty resi: <b>' + it.raw_qty + '</b></span>',
       '        ' + multBadge,
-      '        ' + statusBadge,
+      '        <span id="resi-item-status-' + idx + '" class="inline-flex flex-wrap items-center gap-1">' + statusBadge + '</span>',
       it.had_decimal_qty ? '        <span class="text-[10px] text-rose-600 font-bold">Qty dibulatkan</span>' : '',
       '      </div>',
       '    </div>',
       '    <span id="resi-item-sub-' + idx + '" class="text-xs font-black font-mono text-slate-800 shrink-0">' + _resiRp(sub) + '</span>',
       '  </div>',
       '  <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">',
-      '    <div class="sm:col-span-6 space-y-1">',
-      '      <input type="text" value="' + _resiAttr(it.search_query || '') + '" oninput="filterResiConfirmStock(' + idx + ', this.value)" placeholder="Filter barang stok..." class="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] outline-none focus:ring-1 focus:ring-blue-500">',
-      '      <select id="resi-item-stock-' + idx + '" onchange="selectResiConfirmStock(' + idx + ', this.value)" class="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-[11px] font-bold uppercase outline-none focus:ring-2 focus:ring-blue-500">',
-      '        ' + _buildStockOptionsHtml(it.stok_id, it.search_query),
-      '      </select>',
+      '    <div class="sm:col-span-6">',
+      '      <label for="resi-item-stock-input-' + idx + '" class="block text-[9px] font-bold uppercase text-slate-400 mb-0.5">Barang Stok</label>',
+      '      <div class="relative">',
+      '        <input type="text" id="resi-item-stock-input-' + idx + '" autocomplete="off" value="' + _resiAttr(inputVal) + '"',
+      '          oninput="filterResiConfirmStock(' + idx + ', this.value)"',
+      '          onfocus="filterResiConfirmStock(' + idx + ', this.value, true)"',
+      '          onkeydown="handleResiStockKeydown(' + idx + ', event)"',
+      '          placeholder="Ketik nama barang stok..."',
+      '          class="w-full pl-2.5 pr-7 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold uppercase text-slate-800 outline-none focus:ring-2 focus:ring-blue-500">',
+      '        <button type="button" id="resi-item-stock-clear-' + idx + '" onclick="clearResiConfirmStock(' + idx + ')" title="Hapus pilihan stok" class="' + (inputVal || mapped ? '' : 'hidden ') + 'absolute right-1.5 top-1/2 -translate-y-1/2 w-5 h-5 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center text-sm leading-none">&times;</button>',
+      '      </div>',
       '    </div>',
       '    <div class="sm:col-span-2">',
       '      <label class="block text-[9px] font-bold uppercase text-slate-400 mb-0.5">Qty Jual</label>',
@@ -695,26 +891,109 @@ function _renderResiConfirmItems() {
   _updateResiConfirmSummary();
 }
 
-function filterResiConfirmStock(idx, queryText) {
+function filterResiConfirmStock(idx, queryText, fromFocus = false) {
   const it = _resiState.editableItems[idx];
   if (!it) return;
-  it.search_query = String(queryText || '');
-  const sel = document.getElementById('resi-item-stock-' + idx);
-  if (sel) sel.innerHTML = _buildStockOptionsHtml(it.stok_id, it.search_query);
+  const q = String(queryText || '');
+  if (!fromFocus) {
+    it.search_query = q;
+    if (!q.trim() && it.stok_id !== null) {
+      it.stok_id = null;
+      it.stock_name = '';
+      it.sisa_stok = null;
+      it.kategori = '';
+    }
+    _syncResiConfirmCardStatus(idx);
+    _updateResiConfirmSummary();
+  }
+  _renderResiStockDropdown(idx, q);
+}
+
+function handleResiStockKeydown(idx, e) {
+  if (!e) return;
+  const dd = document.getElementById('resi-stock-float-dropdown');
+  const isOpen = Boolean(dd && !dd.classList.contains('hidden') && _resiState.stockDropIdx === idx);
+
+  if (e.key === 'Escape') {
+    if (isOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      hideResiStockDropdown();
+    }
+    return;
+  }
+
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (!isOpen) {
+      _renderResiStockDropdown(idx, e.target?.value || '');
+      return;
+    }
+    const list = _resiState.stockDropMatches || [];
+    if (!list.length) return;
+    const step = e.key === 'ArrowDown' ? 1 : -1;
+    let nextPos = Number(_resiState.stockDropActivePos ?? -1) + step;
+    if (nextPos < 0) nextPos = list.length - 1;
+    if (nextPos >= list.length) nextPos = 0;
+    _resiState.stockDropActivePos = nextPos;
+    dd.querySelectorAll('[data-resi-stock-pos]').forEach((btn) => {
+      const active = Number(btn.getAttribute('data-resi-stock-pos')) === nextPos;
+      btn.classList.toggle('bg-blue-50', active);
+      btn.classList.toggle('ring-1', active);
+      btn.classList.toggle('ring-inset', active);
+      btn.classList.toggle('ring-blue-300', active);
+      if (active) btn.scrollIntoView({ block: 'nearest' });
+    });
+    return;
+  }
+
+  if (e.key === 'Enter' && isOpen) {
+    const list = _resiState.stockDropMatches || [];
+    const pos = Number(_resiState.stockDropActivePos ?? 0);
+    if (list[pos]) {
+      e.preventDefault();
+      selectResiConfirmStockByPos(idx, pos);
+    }
+  }
+}
+
+function selectResiConfirmStockByPos(idx, pos) {
+  const stock = (_resiState.stockDropMatches || [])[pos];
+  if (!stock) return;
+  selectResiConfirmStock(idx, stock.id);
+}
+
+function clearResiConfirmStock(idx) {
+  const it = _resiState.editableItems[idx];
+  if (!it) return;
+  it.search_query = '';
+  it.stok_id = null;
+  it.stock_name = '';
+  it.sisa_stok = null;
+  it.kategori = '';
+  _renderResiConfirmItems();
+  const inp = document.getElementById('resi-item-stock-input-' + idx);
+  if (inp) {
+    inp.focus();
+    _renderResiStockDropdown(idx, '');
+  }
 }
 
 function selectResiConfirmStock(idx, stokId) {
   const it = _resiState.editableItems[idx];
   if (!it) return;
+  hideResiStockDropdown();
   const stock = (stokId && typeof getStockById === 'function') ? getStockById(stokId) : null;
   if (!stock) {
     it.stok_id = null;
     it.stock_name = '';
     it.sisa_stok = null;
     it.kategori = '';
+    it.search_query = '';
   } else {
     it.stok_id = stock.id;
     it.stock_name = stock.nama_barang;
+    it.search_query = stock.nama_barang;
     it.sisa_stok = stock.sisa_stok;
     it.kategori = stock.kategori || '';
     if (typeof getHargaBerlaku === 'function') {
@@ -759,6 +1038,7 @@ function _updateResiConfirmSummary() {
 }
 
 function closeResiConfirmModal() {
+  hideResiStockDropdown();
   const modal = document.getElementById('modal-resi-confirm');
   if (!modal) return;
   modal.classList.add('hidden');
@@ -897,10 +1177,16 @@ async function confirmOwnResiPackOnly() {
     });
     if (error) throw new Error(error.message);
     if (!data || !data.ok) {
+      if (data && data.reason === 'ALREADY_CONFIRMED') {
+        closeResiConfirmModal();
+        _markPendingResiRemovedLocally(resi.id);
+        refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
+      }
       throw new Error(data?.reason === 'ALREADY_CONFIRMED' ? 'Resi sudah dikonfirmasi sebelumnya.' : ('Gagal mengunci resi: ' + (data?.reason || 'unknown')));
     }
     closeResiConfirmModal();
-    await refreshResiPendingList();
+    _markPendingResiRemovedLocally(resi.id);
+    refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
     _resiToast('success', 'Resi ' + resi.no_pesanan + ' ditandai CONFIRMED (packing).');
     return true;
   } catch (err) {
@@ -924,6 +1210,12 @@ async function confirmLinkedPendingResi(savedTrxId) {
 
     if (error || !data || !data.ok) {
       const reason = error?.message || data?.reason || 'UNKNOWN';
+      if (data && data.reason === 'ALREADY_CONFIRMED') {
+        window._activePendingResi = null;
+        _markPendingResiRemovedLocally(active.id);
+        mountResiScanBar();
+        refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
+      }
       if (window.Swal) {
         await window.Swal.fire({
           icon: 'warning',
@@ -938,7 +1230,9 @@ async function confirmLinkedPendingResi(savedTrxId) {
     }
 
     window._activePendingResi = null;
-    await refreshResiPendingList();
+    _markPendingResiRemovedLocally(active.id);
+    mountResiScanBar();
+    refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
     _resiToast('success', 'Resi ' + active.no_pesanan + ' dikunci ke transaksi ' + savedTrxId + '.', 3500);
     return true;
   } catch (err) {
@@ -1008,3 +1302,9 @@ window.applyPendingResiToForm = applyPendingResiToForm;
 window.confirmOwnResiPackOnly = confirmOwnResiPackOnly;
 window.confirmLinkedPendingResi = confirmLinkedPendingResi;
 window.clearLinkedPendingResi = clearLinkedPendingResi;
+window.filterResiConfirmStock = filterResiConfirmStock;
+window.selectResiConfirmStock = selectResiConfirmStock;
+window.selectResiConfirmStockByPos = selectResiConfirmStockByPos;
+window.clearResiConfirmStock = clearResiConfirmStock;
+window.handleResiStockKeydown = handleResiStockKeydown;
+window.hideResiStockDropdown = hideResiStockDropdown;

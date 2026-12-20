@@ -1,5 +1,5 @@
 // UBAH NAMA CACHE INI SETIAP KALI ADA PEMBARUAN PADA HTML/CSS/JS
-const CACHE_NAME = 'kasir-cache-v16';
+const CACHE_NAME = 'kasir-cache-v17';
 const urlsToCache = [
   './',
   './index.html',
