@@ -202,8 +202,12 @@ function _ensureResiModalsMounted() {
 // BADGE & PANEL SCAN DI FORM PENJUALAN
 // ============================================================================
 function _updateResiPendingBadges(count) {
+  const prev = Number(_resiState.pendingCount || 0);
   const n = Math.max(0, Number(count || 0));
   _resiState.pendingCount = n;
+  if (prev !== n) {
+    console.info('[resi-pending] badge:', prev, '->', n);
+  }
   document.querySelectorAll('#resi-pending-badge, [data-resi-pending-badge]').forEach((el) => {
     el.textContent = n > 99 ? '99+' : String(n);
     el.classList.toggle('hidden', n <= 0);
@@ -318,8 +322,11 @@ function _markPendingResiRemovedLocally(resiId) {
   const alreadyMarked = _resiState.recentlyConfirmedIds.has(idStr);
   _resiState.recentlyConfirmedIds.set(idStr, nowTs + 20000);
 
-  _resiState.pendingRows = (_resiState.pendingRows || []).filter((r) => String(r.id) !== idStr);
-  if (!alreadyMarked) {
+  const prevRows = _resiState.pendingRows || [];
+  const wasInRows = prevRows.some((r) => String(r.id) === idStr);
+  _resiState.pendingRows = prevRows.filter((r) => String(r.id) !== idStr);
+  const listTruncated = Number(_resiState.pendingCount || 0) > prevRows.length;
+  if (!alreadyMarked && (wasInRows || listTruncated)) {
     _updateResiPendingBadges(Math.max(0, Number(_resiState.pendingCount || 0) - 1));
   }
   if (_isPendingListModalOpen()) {
@@ -1238,6 +1245,11 @@ async function confirmLinkedPendingResi(savedTrxId) {
       return false;
     }
 
+    console.info('[resi-pending] confirm_resi_link OK:', {
+      resi_id: active.id,
+      no_pesanan: active.no_pesanan,
+      savedTrxId: String(savedTrxId)
+    });
     window._activePendingResi = null;
     _markPendingResiRemovedLocally(active.id);
     mountResiScanBar();
@@ -1263,12 +1275,20 @@ function setupResiPendingRealtime() {
   }
 
   let didInitialSub = false;
-  const ch = supabaseClient.channel('kasir-resi-pending-realtime');
-  ch.on('postgres_changes', { event: '*', schema: 'public', table: 'resi_import_log' }, () => {
+  const triggerRefresh = (tableName, payload) => {
+    console.info('[resi-pending] realtime:', tableName, payload?.eventType || '');
     clearTimeout(_resiState.rtTimer);
     _resiState.rtTimer = setTimeout(() => {
       refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
-    }, 350);
+    }, 300);
+  };
+
+  const ch = supabaseClient.channel('kasir-resi-pending-realtime');
+  ch.on('postgres_changes', { event: '*', schema: 'public', table: 'resi_import_log' }, (payload) => {
+    triggerRefresh('resi_import_log', payload);
+  });
+  ch.on('postgres_changes', { event: '*', schema: 'public', table: 'transaksi' }, (payload) => {
+    triggerRefresh('transaksi', payload);
   });
   ch.subscribe((status, err) => {
     _resiState.rtStatus = status;
