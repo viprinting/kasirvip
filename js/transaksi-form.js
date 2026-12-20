@@ -1119,6 +1119,9 @@ async function savePenjualan() {
     if (isLinkedResi && typeof window.confirmLinkedPendingResi === 'function') {
       if (savedId) {
         await window.confirmLinkedPendingResi(savedId);
+        if (typeof window.fetchTransactions === 'function') {
+          window.fetchTransactions({ force: true, showLoading: false }).catch(() => {});
+        }
       } else if (typeof toast === 'function') {
         toast('warning', 'Transaksi tersimpan tanpa ID; cek dan kunci resi pending secara manual.', 5000);
       }

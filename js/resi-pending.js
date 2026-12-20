@@ -387,6 +387,28 @@ function renderPendingResiListRows(searchText = '') {
 // ============================================================================
 // LOOKUP RESI & MODAL KONFIRMASI PRODUK
 // ============================================================================
+async function _checkResiAlreadyInTransaksi(resiCode, orderCode = '') {
+  if (!supabaseClient) return null;
+  const normResi = _normalizeResiCode(resiCode);
+  const normOrder = _normalizeResiCode(orderCode);
+  const keys = [normResi, normOrder].filter((k) => k && k.length >= 6);
+  if (!keys.length) return null;
+
+  for (const key of keys) {
+    const { data, error } = await supabaseClient
+      .from('transaksi')
+      .select('id, kategori, keterangan, waktu')
+      .ilike('keterangan', '%' + key + '%')
+      .neq('kategori', 'DIHAPUS')
+      .order('waktu', { ascending: false })
+      .limit(5);
+    if (!error && Array.isArray(data)) {
+      const hit = data.find((r) => !/\[DIHAPUS/i.test(String(r.keterangan || '')));
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
 async function lookupAndPromptResi(rawCode) {
   const cleanCode = _normalizeResiCode(rawCode);
   if (!cleanCode) {
@@ -424,6 +446,23 @@ async function lookupAndPromptResi(rawCode) {
     }
 
     const resi = data.resi || {};
+    const dupTrx = await _checkResiAlreadyInTransaksi(resi.no_resi || cleanCode, resi.no_pesanan || '');
+    if (dupTrx && resi.status !== 'CANCELLED') {
+      await Swal.fire({
+        icon: 'warning',
+        title: 'Resi Sudah Pernah Diinput',
+        html: [
+          '<div class="text-left text-xs space-y-1.5">',
+          '  <p><b>No. Resi:</b> ' + _resiEsc(resi.no_resi || cleanCode) + '</p>',
+          '  <p><b>ID Transaksi:</b> <span class="font-mono font-bold">' + _resiEsc(dupTrx.id) + '</span></p>',
+          '  <p class="text-slate-500">' + _resiEsc(dupTrx.keterangan || '') + '</p>',
+          '</div>'
+        ].join(''),
+        confirmButtonColor: '#2563eb'
+      });
+      _resiToast('warning', 'Resi sudah ada di transaksi ' + dupTrx.id + '.');
+      return false;
+    }
 
     if (resi.status === 'CANCELLED') {
       if (window.Swal) {
