@@ -1415,7 +1415,11 @@ function _rw2RenderNormalOrRincian(listEl, pagEl, rows, detailed) {
     const pel = _getTrxPelanggan(r) || r.subjek || r.nama_pelanggan || '-';
     const masuk = Number(r.masuk || 0);
     const keluar = Number(r.keluar || 0);
-    const isIn = masuk >= keluar && masuk > 0;
+    const tipeUp = String(r.tipe || '').trim().toUpperCase();
+    const katLow = String(r.kategori || '').trim().toLowerCase();
+    const isIn = (masuk > 0 || keluar > 0)
+      ? (masuk >= keluar && masuk > 0)
+      : (tipeUp === 'MASUK' || (tipeUp !== 'KELUAR' && (katLow === 'penjualan' || katLow === 'pelunasan piutang')));
     const amtVal = isIn ? masuk : (keluar > 0 ? keluar : masuk);
     const methodLabel = _getDisplayMethodLabel(r.metode, true) || r.metode || '-';
     const items = _parseTrxDetailItems(r);
@@ -1436,8 +1440,13 @@ function _rw2RenderNormalOrRincian(listEl, pagEl, rows, detailed) {
         }).join('') +
         '</div>';
     } else if (items.length > 0) {
-      const preview = items.slice(0, 2).map((it) => it.nama || it.nama_barang || '').filter(Boolean).join(', ');
-      if (preview) itemsHtml = `<p class="text-[11px] text-slate-500 truncate mt-1">${_rw2Esc(preview)}${items.length > 2 ? ` +${items.length - 2} item` : ''}</p>`;
+      const ketUp = String(r.keterangan || '').toUpperCase();
+      const extraItems = items
+        .map((it) => String(it.nama || it.nama_barang || '').trim())
+        .filter((nm) => nm && !ketUp.includes(nm.toUpperCase()));
+      const uniqueExtra = [...new Set(extraItems)];
+      const preview = uniqueExtra.slice(0, 2).join(', ');
+      if (preview) itemsHtml = `<p class="text-[11px] text-slate-500 truncate mt-1">${_rw2Esc(preview)}${uniqueExtra.length > 2 ? ` +${uniqueExtra.length - 2} item` : ''}</p>`;
     }
 
     const badges = [
@@ -1454,7 +1463,7 @@ function _rw2RenderNormalOrRincian(listEl, pagEl, rows, detailed) {
       '  <div class="flex items-start justify-between gap-3">',
       '    <div class="min-w-0 flex-1">',
       `      <div class="flex flex-wrap items-center gap-1.5"><span class="text-xs sm:text-sm font-black text-slate-800 ${isDel ? 'line-through' : ''} truncate">${_rw2Esc(pel)}</span>${badges}</div>`,
-      `      <p class="text-[10px] sm:text-[11px] text-slate-400 mt-0.5 font-mono">${_rw2Esc(_rw2FormatWaktu(r.waktu))} • ${_rw2Esc(methodLabel)}${r.id ? ' • #' + _rw2Esc(String(r.id).slice(-8)) : ''}</p>`,
+      `      <p class="text-[10px] sm:text-[11px] text-slate-400 mt-0.5 font-mono">${_rw2Esc(_rw2FormatWaktu(r.waktu))} • ${_rw2Esc(methodLabel)}${r.id ? ' • ' + _rw2Esc(String(r.id)) : ''}</p>`,
       r.keterangan ? `<p class="text-[11px] text-slate-600 mt-1 break-words">${_rw2Esc(r.keterangan)}</p>` : '',
       itemsHtml,
       r.catatan_revisi ? `<p class="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 mt-1.5">Revisi: ${_rw2Esc(r.catatan_revisi)}</p>` : '',
