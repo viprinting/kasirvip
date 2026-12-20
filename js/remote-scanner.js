@@ -244,13 +244,13 @@
       };
     }
 
-    if (!data.is_pending || resi.status === 'CONFIRMED' || resi.transaksi_id) {
+    if (!data.is_pending || ['SAVED', 'PARTIAL_RETURN', 'RETURNED'].includes(String(resi.status || '').toUpperCase()) || resi.transaksi_id) {
       return {
         ok: false,
         kind: 'rejected',
         reason: 'ALREADY_CONFIRMED',
         title: 'DITOLAK: Sudah Pernah Diinput',
-        detail: (resi.no_resi || resi.no_pesanan || cleanCode) + ' • ' + (resi.transaksi_id || 'CONFIRMED'),
+        detail: (resi.no_resi || resi.no_pesanan || cleanCode) + ' • ' + (resi.transaksi_id || resi.status || 'SAVED'),
         trxId: resi.transaksi_id || ''
       };
     }

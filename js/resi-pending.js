@@ -543,7 +543,7 @@ async function lookupAndPromptResi(rawCode) {
       return false;
     }
 
-    if (!data.is_pending || resi.status === 'CONFIRMED' || resi.transaksi_id) {
+    if (!data.is_pending || ['SAVED', 'PARTIAL_RETURN', 'RETURNED'].includes(String(resi.status || '').toUpperCase()) || resi.transaksi_id) {
       _clearResiScanInput();
       if (window.Swal) {
         await window.Swal.fire({
@@ -561,7 +561,7 @@ async function lookupAndPromptResi(rawCode) {
           confirmButtonColor: '#f59e0b'
         });
       } else {
-        _resiToast('warning', 'Resi sudah pernah dikonfirmasi (' + (resi.transaksi_id || 'CONFIRMED') + ').');
+        _resiToast('warning', 'Resi sudah pernah disimpan (' + (resi.transaksi_id || resi.status || 'SAVED') + ').');
       }
       _clearResiScanInput();
       return false;
@@ -1167,7 +1167,7 @@ async function confirmOwnResiPackOnly() {
     const ask = await window.Swal.fire({
       icon: 'question',
       title: 'Tandai Packing Saja?',
-      html: 'Resi <b>' + _resiEsc(resi.no_pesanan) + '</b> akan dikunci menjadi <b>CONFIRMED</b> tanpa membuat transaksi kasir dan tanpa memotong stok otomatis.',
+      html: 'Resi <b>' + _resiEsc(resi.no_pesanan) + '</b> akan dikunci menjadi <b>SAVED</b> tanpa membuat transaksi kasir dan tanpa memotong stok otomatis.',
       showCancelButton: true,
       confirmButtonText: 'Ya, Tandai Packing',
       cancelButtonText: 'Batal',
@@ -1195,7 +1195,7 @@ async function confirmOwnResiPackOnly() {
     closeResiConfirmModal();
     _markPendingResiRemovedLocally(resi.id);
     refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
-    _resiToast('success', 'Resi ' + resi.no_pesanan + ' ditandai CONFIRMED (packing).');
+    _resiToast('success', 'Resi ' + resi.no_pesanan + ' ditandai SAVED (packing).');
     return true;
   } catch (err) {
     _resiToast('error', err.message, 4000);
