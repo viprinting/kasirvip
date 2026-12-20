@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 // js/resi-pending.js
 // Alur Pending Resi E-Commerce -> Scan QR Code / Kode 2D / No. Pesanan -> Konfirmasi
 // Daftar Produk -> Muat ke Form Penjualan -> Kunci via confirm_resi_link.
@@ -788,7 +788,7 @@ async function applyPendingResiToForm() {
 
   const noteEl = document.getElementById('pj-catatan');
   if (noteEl) {
-    noteEl.value = '[' + (resi.platform || 'ECOM') + '] Pesanan ' + resi.no_pesanan + (resi.no_resi ? ' / Resi ' + resi.no_resi : '');
+    noteEl.value = '[' + (resi.platform || 'ECOM') + '] Pesanan ' + resi.no_pesanan + (resi.no_resi ? ' | Resi ' + resi.no_resi : '');
   }
 
   const refEl = document.getElementById('pj-metode-ref-input');
