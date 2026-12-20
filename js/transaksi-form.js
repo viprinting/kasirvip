@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // js/transaksi-form.js
 // Formulir Penjualan, Pembelian, Operasional & Refund (100% dinamis dari DB).
 // Bagian 1: Helper config, Mode Pintas generik, UI Penjualan, Item, Kalkulasi,
@@ -1104,7 +1104,20 @@ async function savePenjualan() {
   if (typeof showLoading === 'function') showLoading('Menyimpan penjualan...');
   try {
     const response = await runScript(payload);
-    const savedId = response?.id || response?.trx_id || activeEditId || null;
+    const _extractSavedTrxId = (r) => {
+      if (typeof r === 'string' || typeof r === 'number') {
+        const s = String(r).trim();
+        return s || null;
+      }
+      if (r && typeof r === 'object') {
+        const c = r.id ?? r.trx_id ?? r.transaksi_id ?? r.id_transaksi
+          ?? r.data?.id ?? r.data?.trx_id ?? r.data?.transaksi_id ?? r.data?.id_transaksi
+          ?? r.result?.id ?? r.result?.trx_id ?? r.result?.transaksi_id ?? null;
+        if (c !== null && c !== undefined && String(c).trim() !== '') return String(c).trim();
+      }
+      return null;
+    };
+    const savedId = _extractSavedTrxId(response) || activeEditId || null;
     const isLinkedResi = Boolean(!editMode && window._activePendingResi);
 
     lastSavedTrxId = savedId;
@@ -1122,9 +1135,17 @@ async function savePenjualan() {
         if (typeof window.fetchTransactions === 'function') {
           window.fetchTransactions({ force: true, showLoading: false }).catch(() => {});
         }
-      } else if (typeof toast === 'function') {
-        toast('warning', 'Transaksi tersimpan tanpa ID; cek dan kunci resi pending secara manual.', 5000);
+      } else {
+        console.warn('[transaksi-form] savedId kosong dari process_transaction:', response);
+        if (typeof toast === 'function') {
+          toast('warning', 'Transaksi tersimpan tanpa ID; cek dan kunci resi pending secara manual.', 5000);
+        }
+        if (typeof window.refreshResiPendingList === 'function') {
+          window.refreshResiPendingList().catch(() => {});
+        }
       }
+    } else if (typeof window.refreshResiPendingList === 'function') {
+      window.refreshResiPendingList().catch(() => {});
     }
 
     if (typeof toast === 'function') {

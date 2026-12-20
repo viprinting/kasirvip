@@ -310,6 +310,7 @@ function _isPendingListModalOpen() {
 function _markPendingResiRemovedLocally(resiId) {
   const idStr = String(resiId ?? '').trim();
   if (!idStr) return;
+  _resiState.listReqSeq = (_resiState.listReqSeq || 0) + 1;
   const nowTs = Date.now();
   for (const [k, exp] of _resiState.recentlyConfirmedIds.entries()) {
     if (exp <= nowTs) _resiState.recentlyConfirmedIds.delete(k);
@@ -1210,12 +1211,20 @@ async function confirmLinkedPendingResi(savedTrxId) {
 
     if (error || !data || !data.ok) {
       const reason = error?.message || data?.reason || 'UNKNOWN';
+      console.warn('[resi-pending] confirm_resi_link gagal:', {
+        resi_id: active.id,
+        no_pesanan: active.no_pesanan,
+        savedTrxId: String(savedTrxId),
+        reason,
+        error,
+        data
+      });
       if (data && data.reason === 'ALREADY_CONFIRMED') {
         window._activePendingResi = null;
         _markPendingResiRemovedLocally(active.id);
         mountResiScanBar();
-        refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
       }
+      refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
       if (window.Swal) {
         await window.Swal.fire({
           icon: 'warning',
@@ -1237,6 +1246,7 @@ async function confirmLinkedPendingResi(savedTrxId) {
     return true;
   } catch (err) {
     console.error('[resi-pending] confirmLinkedPendingResi error:', err);
+    refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
     _resiToast('warning', 'TRX ' + savedTrxId + ' tersimpan, tapi gagal mengunci resi: ' + err.message, 5000);
     return false;
   }
@@ -1252,16 +1262,25 @@ function setupResiPendingRealtime() {
     _resiState.rtChannel = null;
   }
 
+  let didInitialSub = false;
   const ch = supabaseClient.channel('kasir-resi-pending-realtime');
   ch.on('postgres_changes', { event: '*', schema: 'public', table: 'resi_import_log' }, () => {
     clearTimeout(_resiState.rtTimer);
     _resiState.rtTimer = setTimeout(() => {
-      refreshResiPendingList({
-        renderModal: Boolean(document.getElementById('modal-resi-pending-list') && !document.getElementById('modal-resi-pending-list').classList.contains('hidden'))
-      });
-    }, 400);
+      refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
+    }, 350);
   });
-  ch.subscribe();
+  ch.subscribe((status, err) => {
+    _resiState.rtStatus = status;
+    if (status === 'SUBSCRIBED') {
+      if (didInitialSub) {
+        refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
+      }
+      didInitialSub = true;
+    } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+      console.warn('[resi-pending] realtime status:', status, err || '');
+    }
+  });
   _resiState.rtChannel = ch;
   return ch;
 }
@@ -1275,10 +1294,38 @@ function _initResiPendingModule() {
   refreshResiPendingList();
   setupResiPendingRealtime();
 
-  window.addEventListener('online', () => refreshResiPendingList());
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') refreshResiPendingList();
+  window.addEventListener('online', () => refreshResiPendingList({ renderModal: _isPendingListModalOpen() }));
+  window.addEventListener('focus', () => {
+    clearTimeout(_resiState.focusTimer);
+    _resiState.focusTimer = setTimeout(() => {
+      if (document.visibilityState === 'visible') {
+        refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
+      }
+    }, 400);
   });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
+    }
+  });
+  window.addEventListener('transactionSaved', () => {
+    clearTimeout(_resiState.txSyncTimer);
+    _resiState.txSyncTimer = setTimeout(() => {
+      refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
+    }, 600);
+    clearTimeout(_resiState.txSyncTimer2);
+    _resiState.txSyncTimer2 = setTimeout(() => {
+      refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
+    }, 2200);
+  });
+
+  if (_resiState.pollTimer) clearInterval(_resiState.pollTimer);
+  _resiState.pollTimer = setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    if (navigator.onLine === false) return;
+    if (_resiState.scanBusy) return;
+    refreshResiPendingList({ renderModal: _isPendingListModalOpen() }).catch(() => {});
+  }, 20000);
 }
 
 if (document.readyState === 'loading') {

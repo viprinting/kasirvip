@@ -1,8 +1,9 @@
 {
-  "name": "Kasir & Arus Kas Modern",
-  "short_name": "Kasir Modern",
-  "description": "Aplikasi kasir, transaksi, stok, dan arus kas multi-cabang yang dapat dikonfigurasi.",
-  "start_url": "./index.html?mode=pwa",
+  "id": "./?app=kasirvip",
+  "name": "KasirVIP — Kasir & Arus Kas",
+  "short_name": "KasirVIP",
+  "description": "Aplikasi kasir, transaksi, stok, dan arus kas KasirVIP.",
+  "start_url": "./index.html?app=kasirvip",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
@@ -16,16 +17,16 @@
   ],
   "icons": [
     {
-      "src": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA1MTIgNTEyIj48cmVjdCB3aWR0aD0iNTEyIiBoZWlnaHQ9IjUxMiIgcng9IjExMiIgZmlsbD0iIzI1NjNlYiIvPjxyZWN0IHg9IjEyOCIgeT0iMTA4IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI5NiIgcng9IjI4IiBmaWxsPSIjZmZmZmZmIi8+PHJlY3QgeD0iMTY4IiB5PSIxNTYiIHdpZHRoPSIxNzYiIGhlaWdodD0iNTIiIHJ4PSIxMiIgZmlsbD0iI2RiZWFmZSIvPjxjaXJjbGUgY3g9IjE5MiIgY3k9IjI2NCIgcj0iMTgiIGZpbGw9IiMyNTYzZWIiLz48Y2lyY2xlIGN4PSIyNTYiIGN5PSIyNjQiIHI9IjE4IiBmaWxsPSIjMjU2M2ViIi8+PGNpcmNsZSBjeD0iMzIwIiBjeT0iMjY0IiByPSIxOCIgZmlsbD0iIzI1NjNlYiIvPjxjaXJjbGUgY3g9IjE5MiIgY3k9IjMyOCIgcj0iMTgiIGZpbGw9IiM5M2M1ZmQiLz48cmVjdCB4PSIyMzgiIHk9IjMxMCIgd2lkdGg9IjEwMCIgaGVpZ2h0PSIzNiIgcng9IjE4IiBmaWxsPSIjMTBiOTgxIi8+PC9zdmc+",
+      "src": "./icon-192x192.png?v=20261221-vip1",
       "sizes": "192x192",
-      "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "type": "image/png",
+      "purpose": "any"
     },
     {
-      "src": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA1MTIgNTEyIj48cmVjdCB3aWR0aD0iNTEyIiBoZWlnaHQ9IjUxMiIgcng9IjExMiIgZmlsbD0iIzI1NjNlYiIvPjxyZWN0IHg9IjEyOCIgeT0iMTA4IiB3aWR0aD0iMjU2IiBoZWlnaHQ9IjI5NiIgcng9IjI4IiBmaWxsPSIjZmZmZmZmIi8+PHJlY3QgeD0iMTY4IiB5PSIxNTYiIHdpZHRoPSIxNzYiIGhlaWdodD0iNTIiIHJ4PSIxMiIgZmlsbD0iI2RiZWFmZSIvPjxjaXJjbGUgY3g9IjE5MiIgY3k9IjI2NCIgcj0iMTgiIGZpbGw9IiMyNTYzZWIiLz48Y2lyY2xlIGN4PSIyNTYiIGN5PSIyNjQiIHI9IjE4IiBmaWxsPSIjMjU2M2ViIi8+PGNpcmNsZSBjeD0iMzIwIiBjeT0iMjY0IiByPSIxOCIgZmlsbD0iIzI1NjNlYiIvPjxjaXJjbGUgY3g9IjE5MiIgY3k9IjMyOCIgcj0iMTgiIGZpbGw9IiM5M2M1ZmQiLz48cmVjdCB4PSIyMzgiIHk9IjMxMCIgd2lkdGg9IjEwMCIgaGVpZ2h0PSIzNiIgcng9IjE4IiBmaWxsPSIjMTBiOTgxIi8+PC9zdmc+",
+      "src": "./icon-512x512.png?v=20261221-vip1",
       "sizes": "512x512",
-      "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "type": "image/png",
+      "purpose": "any"
     }
   ]
 }

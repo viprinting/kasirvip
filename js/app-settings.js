@@ -749,7 +749,7 @@ function getOrderTypes() {
 
 function getLogoUrl(shopNameOrObj = null) {
   // Paksa logo tampilan awal & sidebar memakai icon-512x512.png
-  return 'icon-512x512.png';
+  return 'icon-512x512.png?v=20261221-vip1';
 }
 
 function isAppConfigReady() {
