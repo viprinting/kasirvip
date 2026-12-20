@@ -576,6 +576,7 @@ function handleNavLainnya() {
     tile('Riwayat Cancel', 'Arsip audit transaksi dibatalkan', 'ban', 'bg-slate-200 text-slate-700', "changeTab('cancel')"),
     tile('Kelola Stok', 'Tambah barang, edit harga & kategori', 'package', 'bg-emerald-100 text-emerald-600', "changeTab('stok')"),
     tile('Kelola Pelanggan', 'Edit data & warna badge member', 'users', 'bg-teal-100 text-teal-600', "changeTab('pelanggan')"),
+    tile('2 Perangkat (Scan HP)', 'Jadikan HP scanner otomatis ke laptop', 'smartphone', 'bg-cyan-100 text-cyan-700', "window.openRemoteScannerModal && window.openRemoteScannerModal()"),
     _rtIsAdmin() ? tile('Pengaturan Admin', 'Kelola cabang, dompet & global', 'settings-2', 'bg-purple-100 text-purple-600', "changeTab('pengaturan')") : '',
     panduanUrl ? tile('Panduan PDF', 'Buka dokumen petunjuk penggunaan', 'book-open', 'bg-sky-100 text-sky-600', "changeTab('panduan')") : '',
     '  </div>',

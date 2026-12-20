@@ -239,11 +239,18 @@ function mountResiScanBar() {
     '      <i data-lucide="scan-line" class="w-3.5 h-3.5"></i>',
     '      <span>Scan QR / Barcode / Cek Pending E-Commerce</span>',
     '    </label>',
+    '    <div class="flex items-center gap-1.5">',
+    '      <button type="button" id="btn-rs-bar-open" onclick="window.openRemoteScannerModal && window.openRemoteScannerModal()" class="px-2.5 py-1 rounded-lg bg-cyan-50 hover:bg-cyan-100 text-cyan-800 border border-cyan-200 text-[11px] font-bold flex items-center gap-1.5 transition-all">',
+    '        <span id="rs-bar-dot" class="w-2 h-2 rounded-full bg-slate-300 shrink-0"></span>',
+    '        <i data-lucide="smartphone" class="w-3.5 h-3.5"></i>',
+    '        <span class="hidden sm:inline">2 Perangkat</span>',
+    '      </button>',
     '    <button type="button" onclick="openPendingResiListModal()" class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[11px] font-bold flex items-center gap-1.5 transition-all">',
     '      <i data-lucide="inbox" class="w-3.5 h-3.5"></i>',
     '      <span>Pending</span>',
     '      <span id="resi-pending-badge" class="' + badgeCls + ' px-1.5 py-0.2 rounded-full bg-indigo-600 text-white text-[10px] font-black leading-tight">' + (_resiState.pendingCount > 99 ? '99+' : _resiState.pendingCount) + '</span>',
     '    </button>',
+    '    </div>',
     '  </div>',
     '  <div class="flex gap-2">',
     '    <div class="relative flex-1 min-w-0">',
@@ -264,6 +271,7 @@ function mountResiScanBar() {
   ].join('\n');
 
   _resiIcons(slot);
+  if (typeof window.syncRemoteScannerBarUI === 'function') window.syncRemoteScannerBarUI();
 }
 
 function bukaScannerResi() {
