@@ -700,9 +700,12 @@ function selectResiConfirmStock(idx, stokId) {
     it.stock_name = stock.nama_barang;
     it.sisa_stok = stock.sisa_stok;
     it.kategori = stock.kategori || '';
-    if (it.unit_price <= 0 && typeof getHargaBerlaku === 'function') {
+    if (typeof getHargaBerlaku === 'function') {
       const custObj = _findPelangganForResi(_resiState.currentLookup?.resi);
-      it.unit_price = Math.round(Number(getHargaBerlaku(stock, custObj) || 0));
+      const resolvedPrice = Math.round(Number(getHargaBerlaku(stock, custObj) || 0));
+      if (resolvedPrice > 0) {
+        it.unit_price = resolvedPrice;
+      }
     }
   }
   _renderResiConfirmItems();
