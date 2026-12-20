@@ -28,6 +28,7 @@
     hpMode: '2d',
     hpScanner: null,
     hpStarting: false,
+    hpPaused: false,
     wakeLock: null,
     audioCtx: null,
     modalsMounted: false,
@@ -698,6 +699,34 @@
       try { if (inst.isScanning) await inst.stop(); } catch (_) {}
       try { await inst.clear(); } catch (_) {}
     }
+    try {
+      const reader = document.getElementById('rs-hp-reader');
+      const video = reader ? reader.querySelector('video') : null;
+      if (video && video.srcObject && typeof video.srcObject.getTracks === 'function') {
+        video.srcObject.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+        video.srcObject = null;
+      }
+    } catch (_) {}
+  }
+
+  function _rsSetHpCameraView(paused, descText) {
+    _rs.hpPaused = Boolean(paused);
+    const readerEl = document.getElementById('rs-hp-reader');
+    const panelEl = document.getElementById('rs-hp-paused-panel');
+    const descEl = document.getElementById('rs-hp-paused-desc');
+    if (readerEl) readerEl.classList.toggle('hidden', _rs.hpPaused);
+    if (panelEl) {
+      panelEl.classList.toggle('hidden', !_rs.hpPaused);
+      panelEl.style.display = _rs.hpPaused ? 'flex' : 'none';
+      if (_rs.hpPaused) _rsIcons(panelEl);
+    }
+    if (descEl && descText) descEl.textContent = String(descText);
+  }
+
+  async function _rsPauseHpCamera(descText) {
+    _rsSetHpCameraView(true, descText || 'Kamera dimatikan otomatis setelah 1 resi dipindai.');
+    await _rsStopHpCamera();
+    await _rsReleaseWakeLock();
   }
 
   async function _rsStartHpCamera(modeOverride) {
@@ -715,6 +744,7 @@
     }
     _rsSyncModeButtons();
 
+    _rsSetHpCameraView(false);
     _rs.hpStarting = true;
     try {
       await _rsStopHpCamera();
@@ -741,8 +771,12 @@
             return { width: Math.min(260, Math.max(160, Math.round(side * 0.72))), height: Math.min(260, Math.max(160, Math.round(side * 0.72))) };
           }
         },
-        (decodedText) => {
-          _rsProcessPhoneScan(decodedText, false);
+        async (decodedText) => {
+          if (_rs.hpPaused || _rs.scanBusy) return;
+          const cleanCode = _rsNormCode(decodedText);
+          if (!cleanCode) return;
+          await _rsPauseHpCamera('Scan selesai (' + cleanCode + '). Kamera dimatikan untuk hemat baterai.');
+          await _rsProcessPhoneScan(cleanCode, false);
         },
         () => {}
       );
@@ -753,6 +787,7 @@
       const msg = /permission|notallowed/i.test(String(err))
         ? 'Izin kamera ditolak. Aktifkan izin kamera browser.'
         : 'Kamera gagal dibuka. Gunakan input manual di bawah.';
+      _rsSetHpCameraView(true, msg);
       _rsSetHpBanner('err', 'Kamera Gagal Aktif', msg);
     } finally {
       _rs.hpStarting = false;
@@ -879,6 +914,17 @@
         '  </div>',
         '  <div class="rounded-2xl overflow-hidden bg-black border border-slate-700 min-h-[220px] flex items-center justify-center relative">',
         '    <div id="rs-hp-reader" class="w-full"></div>',
+        '    <div id="rs-hp-paused-panel" class="hidden w-full p-5 flex flex-col items-center justify-center text-center gap-3 bg-slate-900/95" style="display:none">',
+        '      <div class="w-12 h-12 rounded-2xl bg-slate-800 border border-slate-700 flex items-center justify-center text-cyan-400"><i data-lucide="camera-off" class="w-6 h-6"></i></div>',
+        '      <div class="space-y-0.5">',
+        '        <p class="text-sm font-black text-white">Kamera Dimatikan</p>',
+        '        <p id="rs-hp-paused-desc" class="text-[11px] text-slate-400">Hemat baterai setelah 1 resi dipindai.</p>',
+        '      </div>',
+        '      <button type="button" id="rs-btn-next-scan" onclick="window._rsActionNextScan()" class="w-full max-w-xs py-3 px-4 rounded-xl bg-cyan-500 hover:bg-cyan-400 active:scale-[0.98] text-slate-950 text-sm font-black flex items-center justify-center gap-2 shadow-lg shadow-cyan-500/20">',
+        '        <i data-lucide="camera" class="w-4 h-4"></i>',
+        '        <span>Scan Resi Berikutnya</span>',
+        '      </button>',
+        '    </div>',
         '  </div>',
         '  <div class="flex gap-2">',
         '    <button type="button" id="rs-btn-mode-1d" onclick="window._rsActionSwitchMode(\'1d\')" class="flex-1 py-2 rounded-xl text-xs font-black bg-slate-800 text-slate-300 border border-slate-700">Barcode 1D</button>',
@@ -1010,6 +1056,7 @@
   async function closeRemotePhoneScanner() {
     await _rsStopHpCamera();
     await _rsReleaseWakeLock();
+    _rsSetHpCameraView(false);
     const hp = document.getElementById('modal-rs-hp-scanner');
     if (hp) {
       hp.classList.add('hidden');
@@ -1080,6 +1127,7 @@
       hp.classList.remove('hidden');
       hp.style.display = 'flex';
     }
+    _rsSetHpCameraView(false);
     _rsRenderHpLogs();
     await _rsConnectChannel('scanner', c);
     await _rsStartHpCamera();
@@ -1087,6 +1135,13 @@
 
   window._rsActionSwitchMode = async function (mode) {
     await _rsStartHpCamera(mode);
+  };
+
+  window._rsActionNextScan = async function () {
+    _rsUnlockAudio();
+    if (_rs.scanBusy || _rs.hpStarting) return;
+    _rs.lastScanned = { code: '', at: 0 };
+    await _rsStartHpCamera(_rs.hpMode);
   };
 
   window._rsActionManualSend = async function () {
@@ -1147,7 +1202,7 @@
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         const hp = document.getElementById('modal-rs-hp-scanner');
-        if (hp && !hp.classList.contains('hidden')) {
+        if (hp && !hp.classList.contains('hidden') && !_rs.hpPaused && _rs.hpScanner) {
           _rsAcquireWakeLock();
         }
       }
